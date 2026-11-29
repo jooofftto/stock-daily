@@ -320,22 +320,32 @@ __BLOCKS__
 
 
 def publish_pages(A, D=None):
-    """把完整报告写入 docs/，返回 (昨日涨停开盘链接, 开盘速览链接)"""
-    link1 = link2 = ''
+    """写入三个页面，返回 (昨日涨停开盘, 开盘速览, 开盘前热点) 三个链接"""
+    link1 = link2 = link3 = ''
     try:
         root = os.path.dirname(os.path.abspath(__file__))
         docs = os.path.join(root, 'docs')
         os.makedirs(docs, exist_ok=True)
+
         html = make_report_html(A)
         fn = A['tday'] + '.html'
         open(os.path.join(docs, fn), 'w', encoding='utf-8').write(html)
         open(os.path.join(docs, 'index.html'), 'w', encoding='utf-8').write(html)
-        print('报告已写入 docs/%s' % fn)
+        print('① 昨日涨停开盘 → docs/%s' % fn)
 
+        ofn = nfn = None
         if D:
             ofn = A['tday'] + '_open.html'
             open(os.path.join(docs, ofn), 'w', encoding='utf-8').write(make_open_html(D, A['yday'], A['tday']))
-            print('开盘速览已写入 docs/%s（开盘涨停 %d 只）' % (ofn, len(D['open_limit'])))
+            print('② 开盘速览 → docs/%s（竞价封板 %d 只）' % (ofn, len(D['open_limit'])))
+
+        try:
+            gl, news = fetch_global(), fetch_news(20)
+            nfn = A['tday'] + '_news.html'
+            open(os.path.join(docs, nfn), 'w', encoding='utf-8').write(make_news_html(gl, news, A['tday']))
+            print('③ 开盘前热点 → docs/%s（外盘 %d 个，快讯 %d 条）' % (nfn, len(gl), len(news)))
+        except Exception as e:
+            print('开盘前热点生成失败:', str(e)[:100])
 
         files = sorted([f for f in os.listdir(docs) if f.endswith('.html')
                         and f not in ('index.html', 'list.html')], reverse=True)
@@ -349,10 +359,11 @@ def publish_pages(A, D=None):
             owner, name = repo.split('/')[:2]
             base = 'https://%s.github.io/%s/' % (owner.lower(), name)
             link1 = base + fn
-            if D: link2 = base + ofn
+            if ofn: link2 = base + ofn
+            if nfn: link3 = base + nfn
     except Exception as e:
         print('发布报告失败:', str(e)[:100])
-    return link1, link2
+    return link1, link2, link3
 
 
 # ---------------- 开盘速览：开盘涨停股 + 板块开盘涨幅 ----------------
@@ -383,11 +394,12 @@ def _board(code):
 
 def fetch_open_board(tday):
     """开盘速览数据。
-    开盘涨停用「涨停池的首次封板时间 fbt ≤ 09:30」判定——这是交易所口径的封板时刻，
-    比任何价格推算都可靠（不受 ST 档位、除权、新股无限制等干扰）。
-    行业/板块开盘涨幅则用行情源的今开与昨收计算。"""
+    开盘涨停的判定（全市场扫描，含开板个股）：
+      ① 开盘价 == 当日最高价（开盘即涨停时，盘中不可能出现更高价）
+      ② 且开盘价精确等于某一档理论涨停价（5/10/20/30%）
+    两个条件同时满足，误判率极低。另外用涨停池补充「是否最终封住、封板时间、连板数」。"""
     FS = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048'
-    FIELDS = 'f12,f14,f17,f18,f100'
+    FIELDS = 'f2,f12,f14,f15,f17,f18,f100'
 
     def page(pn):
         url = ('https://push2.eastmoney.com/api/qt/clist/get?pn=%d&pz=100&po=1&np=1&fltt=2&invt=2'
@@ -404,36 +416,47 @@ def fetch_open_board(tday):
         for r in ex.map(page, range(1, 62)):
             rows.extend(r)
 
-    gaps = {}
-    for r in rows:
-        o, pc, hy = r.get('f17'), r.get('f18'), (r.get('f100') or '').strip()
-        if not isinstance(o, (int, float)) or not isinstance(pc, (int, float)) or pc <= 0:
-            continue
-        if hy:
-            gaps.setdefault(hy, []).append((o / pc - 1) * 100)
-    total = sum(len(v) for v in gaps.values())
+    # 涨停池：用于标注「最终是否封住」「封板时间」「连板数」
+    pool = {it['c']: it for it in limitup_pool(tday)}
 
-    # 开盘涨停：涨停池中首次封板时间早于 09:30
-    open_limit = []
-    pool = limitup_pool(tday)
-    for it in pool:
-        fbt = it.get('fbt') or 0
-        if not fbt or fbt > 93000:
+    gaps, open_limit = {}, []
+    for r in rows:
+        c, nm = r.get('f12'), r.get('f14')
+        o, pc, hi = r.get('f17'), r.get('f18'), r.get('f15')
+        hy = (r.get('f100') or '').strip()
+        if not c or not isinstance(o, (int, float)) or not isinstance(pc, (int, float)) or pc <= 0:
             continue
-        pc = None
-        for r in rows:
-            if r.get('f12') == it['c']:
-                pc = r.get('f18'); o = r.get('f17'); break
-        else:
-            o = pc = None
-        gap = ((o / pc - 1) * 100) if (o and pc) else None
-        open_limit.append({'c': it['c'], 'n': it['n'], 'b': _board(it['c']),
-                           'hy': (it.get('hybk') or '').strip(),
-                           'open': o, 'prev': pc, 'gap': gap,
-                           'fbt': '%s:%s' % (str(fbt).zfill(6)[:2], str(fbt).zfill(6)[2:4]),
-                           'lbc': it.get('lbc') or 1,
-                           'pct': it.get('zdp')})
-    open_limit.sort(key=lambda x: (-(x['lbc'] or 0), -(x['gap'] or -99)))
+        gap = (o / pc - 1) * 100
+        if hy:
+            gaps.setdefault(hy, []).append(gap)
+
+        if not isinstance(hi, (int, float)): continue
+        if abs(o - hi) > 0.005:            # 条件①：开盘即当日最高
+            continue
+        hit_ratio = None
+        for rt in (0.05, 0.10, 0.20, 0.30):
+            if abs(o - round(pc * (1 + rt), 2)) < 0.005:
+                hit_ratio = rt; break
+        if hit_ratio is None:              # 条件②：开盘价精确等于某档涨停价
+            continue
+
+        it = pool.get(c)
+        last = r.get('f2')
+        limit_price = round(pc * (1 + hit_ratio), 2)
+        # 是否收盘仍封住：直接比价格，不依赖涨停池（池子不收 ST 等特殊标的）
+        held = isinstance(last, (int, float)) and abs(last - limit_price) < 0.005
+        open_limit.append({
+            'c': c, 'n': nm, 'b': _board(c), 'hy': hy,
+            'open': o, 'prev': pc, 'gap': gap, 'lim_pct': round(hit_ratio * 100),
+            'last': last,
+            'held': held,                                            # 收盘是否仍在涨停价
+            'fbt': ('%s:%s' % (str(it.get('fbt')).zfill(6)[:2], str(it.get('fbt')).zfill(6)[2:4])) if it and it.get('fbt') else '',
+            'lbc': (it.get('lbc') or 1) if it else 1,
+            'pct': ((last / pc - 1) * 100) if isinstance(last, (int, float)) else None,
+        })
+
+    # 排序：最终封住的优先，其次连板高的、涨幅大的
+    open_limit.sort(key=lambda x: (not x['held'], -x['lbc'], -(x['gap'] or 0)))
 
     hy_gap = [(k, sum(v)/len(v), len(v)) for k, v in gaps.items() if len(v) >= 3]
     hy_gap.sort(key=lambda x: -x[1])
@@ -453,22 +476,25 @@ def fetch_open_board(tday):
             pass
 
     return {'open_limit': open_limit, 'hy_gap': hy_gap, 'sec': sec,
-            'total': total, 'pool_n': len(pool)}
+            'total': sum(len(v) for v in gaps.values()), 'pool_n': len(pool)}
 
 def make_open_html(D, yday, tday):
     def c(v): return '#cf222e' if v >= 0 else '#1a7f37'
     def sg(v): return '%+.2f%%' % v
 
     ol = D['open_limit']
+    held_n = sum(1 for r in ol if r.get('held'))
     ol_rows = ''.join(
       '<tr><td class="m">%s</td><td><b>%s</b></td><td class="dim">%s</td><td class="dim">%s</td>'
-      '<td class="n">%d</td><td class="n dim">%s</td>'
-      '<td class="n" style="color:#cf222e;font-weight:700">%s</td>'
-      '<td class="n" style="color:#cf222e">%s</td></tr>' % (
-        r['c'], r['n'], r['b'], r['hy'], r['lbc'] or 1, r['fbt'],
-        sg(r['gap']) if r['gap'] is not None else '-',
-        sg(r['pct']) if r.get('pct') is not None else '-')
-      for r in ol) or '<tr><td colspan="8" class="dim" style="text-align:center;padding:16px">今日无竞价即封板的个股</td></tr>'
+      '<td class="n">%d%%</td><td class="n">%d板</td><td class="n dim">%s</td>'
+      '<td class="n">%s</td><td class="n" style="color:%s">%s</td></tr>' % (
+        r['c'], r['n'], r['b'], r['hy'], r['lim_pct'], r['lbc'] or 1,
+        r['fbt'] or '—',
+        ('<span style="color:#1a7f37;font-weight:700">封住</span>' if r['held']
+         else '<span style="color:#9a6700;font-weight:700">开板</span>'),
+        '#cf222e' if (r.get('pct') or 0) >= 0 else '#1a7f37',
+        sg(r['pct']) if r.get('pct') is not None else '—')
+      for r in ol) or '<tr><td colspan="9" class="dim" style="text-align:center;padding:16px">今日无开盘即涨停的个股</td></tr>'
 
     # 板块去重（Ⅱ/Ⅲ 变体只留第一个）
     seen, sec_top = set(), []
@@ -523,9 +549,9 @@ footer{margin-top:22px;padding-top:13px;border-top:1px solid var(--line);font-si
 <div class="sub">__TDAY__ 开盘时点 · 全市场 __TOTAL__ 只有效报价</div>
 
 <div class="card">
-  <h2>竞价即封板 <span class="cnt">首次封板时间 ≤ 09:30，共 __OLN__ 只</span></h2>
+  <h2>开盘即涨停 <span class="cnt">开盘价即涨停价，共 __OLN__ 只（其中 __HELD__ 只收盘仍封住）</span></h2>
   <div class="tw"><table><thead><tr><th>代码</th><th>名称</th><th>市场</th><th>行业</th>
-  <th class="n">昨连板</th><th class="n">封板时间</th><th class="n">开盘涨幅</th><th class="n">当日涨跌</th></tr></thead>
+  <th class="n">涨停幅度</th><th class="n">连板</th><th class="n">封板时间</th><th class="n">状态</th><th class="n">当日涨跌</th></tr></thead>
   <tbody>__OLROWS__</tbody></table></div>
 </div>
 
@@ -549,9 +575,119 @@ footer{margin-top:22px;padding-top:13px;border-top:1px solid var(--line);font-si
 <footer>数据源：东方财富实时行情接口 ｜ 生成时间 __GEN__<br>不构成投资建议</footer>
 </div></body></html>'''
     return tpl.replace('__TDAY__', tday).replace('__TOTAL__', str(D['total'])) \
-              .replace('__OLN__', str(len(ol))).replace('__OLROWS__', ol_rows) \
+              .replace('__OLN__', str(len(ol))).replace('__HELD__', str(held_n)) \
+              .replace('__OLROWS__', ol_rows) \
               .replace('__SECROWS__', sec_rows).replace('__HYROWS__', hy_rows) \
               .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
+
+
+# ---------------- 开盘前热点：外盘 + 财联社/东财快讯 ----------------
+HIGH_KW = ['国常会', '国务院', '降准', '降息', '证监会', '央行', '财政部', '发改委',
+           '关税', '美联储', '议息', '重组', '并购', '中标', '订单', '涨价', '停牌',
+           '复牌', '回购', '增持', '减持', '业绩预告', 'IPO', '退市', '监管']
+
+def fetch_global():
+    """隔夜外盘指数"""
+    u = ('https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2'
+         '&secids=100.DJIA,100.NDX,100.SPX,100.HSI,100.N225&fields=f2,f3,f12,f14')
+    raw = _get(u, timeout=12)
+    out = []
+    if raw:
+        try:
+            for it in (json.loads(raw).get('data') or {}).get('diff') or []:
+                out.append({'n': it.get('f14'), 'p': it.get('f2'), 'pct': it.get('f3')})
+        except Exception:
+            pass
+    return out
+
+def fetch_news(limit=20):
+    """东财 7×24 快讯（JSONP）"""
+    raw = _get('https://newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_50_1_.html', timeout=15)
+    if not raw or '=' not in raw:
+        return []
+    try:
+        js = json.loads(raw.split('=', 1)[1].rstrip(';').strip())
+        lst = js.get('LivesList') or []
+    except Exception:
+        return []
+    out = []
+    for it in lst[:limit]:
+        title = (it.get('title') or '').strip()
+        if not title: continue
+        out.append({'t': (it.get('showtime') or '')[11:16],
+                    'title': title,
+                    'url': it.get('url_w') or '',
+                    'hot': any(k in title for k in HIGH_KW),
+                    'date': (it.get('showtime') or '')[:10]})
+    return out
+
+def make_news_html(gl, news, tday):
+    def c(v): return '#cf222e' if v >= 0 else '#1a7f37'
+    def sg(v): return '%+.2f%%' % v
+
+    gl_cards = ''.join(
+      '<td style="padding:9px 6px;text-align:center;background:#fafbfc;border-radius:8px;width:19%%">'
+      '<div style="font-size:11px;color:#59636e">%s</div>'
+      '<div style="font-size:15px;font-weight:800;color:%s">%s</div>'
+      '<div style="font-size:11px;font-weight:700;color:%s">%s</div></td>'
+      % (g['n'], c(g.get('pct') or 0), ('%.2f' % g['p']) if g.get('p') else '-',
+         c(g.get('pct') or 0), sg(g.get('pct') or 0))
+      for g in gl) if gl else '<td style="padding:12px;color:#8b949e;font-size:12px">外盘数据暂不可用</td>'
+
+    dz = []
+    for x in news:
+        mark = ('<span style="display:inline-block;background:#fdf0ee;color:#cf222e;font-size:10px;'
+                'font-weight:700;padding:1px 5px;border-radius:3px;margin-right:6px">重点</span>') if x['hot'] else ''
+        link = ('<a href="%s" style="color:#1f2328;text-decoration:none">%s</a>' % (x['url'], x['title'])) \
+               if x['url'] else x['title']
+        dz.append(
+          '<tr><td style="padding:7px 9px;font-size:11.5px;color:#8b949e;white-space:nowrap;'
+          'border-bottom:1px solid #eef1f4;vertical-align:top">%s</td>'
+          '<td style="padding:7px 9px;font-size:12.5px;line-height:1.6;border-bottom:1px solid #eef1f4">%s%s</td></tr>'
+          % (x['t'], mark, link))
+    news_rows = ''.join(dz) or ('<tr><td colspan="2" style="padding:16px;text-align:center;'
+                                'color:#8b949e;font-size:12px">暂无快讯</td></tr>')
+
+    return '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>开盘前热点 __TDAY__</title>
+<style>
+:root{--bg:#f6f8fa;--panel:#fff;--ink:#1f2328;--sub:#59636e;--line:#d0d7de}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:20px 16px 50px}
+h1{font-size:20px;font-weight:800;letter-spacing:-.3px}
+.sub{color:var(--sub);font-size:12.5px;margin:3px 0 16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;margin-bottom:14px}
+h2{font-size:14px;font-weight:750;margin-bottom:9px;display:flex;align-items:center;gap:7px}
+h2 .cnt{font-size:11.5px;font-weight:400;color:var(--sub)}
+table{width:100%;border-collapse:collapse;background:var(--panel)}
+.note{background:#fffdf5;border:1px solid #e8dfb8;border-left:4px solid #9a6700;border-radius:8px;
+padding:11px 14px;margin:14px 0;font-size:12px;line-height:1.8}
+footer{margin-top:22px;padding-top:13px;border-top:1px solid var(--line);font-size:11px;color:var(--sub);line-height:1.7}
+</style></head><body><div class="wrap">
+<h1>开盘前热点</h1>
+<div class="sub">__TDAY__ · 隔夜外盘与最新快讯（含开盘前消息）</div>
+
+<div class="card">
+  <h2>隔夜外盘 <span class="cnt">对 A 股开盘情绪有直接影响</span></h2>
+  <table cellpadding="0" cellspacing="0" style="border-collapse:separate;border-spacing:6px 0"><tr>__GLOBAL__</tr></table>
+</div>
+
+<div class="card">
+  <h2>最新快讯 <span class="cnt">标「重点」的含政策/资金/订单类关键词</span></h2>
+  <table><tbody>__NEWS__</tbody></table>
+</div>
+
+<div class="note"><b>怎么用：</b>外盘大涨 + 早间政策类快讯 → 开盘情绪偏强，昨日涨停股溢价通常更高。
+外盘大跌（尤其纳指、费半）→ 科技股承压，昨日高位连板要警惕低开。
+快讯里的「订单/中标/涨价/重组」直接对应个股，可在开盘前挂单；「降准降息/国常会」这类影响的是全市场情绪。</div>
+
+<footer>数据源：东方财富快讯与全球行情接口 ｜ 生成时间 __GEN__<br>
+快讯为平台自动发布，未经人工核实；不构成投资建议</footer>
+</div></body></html>'''.replace('__TDAY__', tday) \
+   .replace('__GLOBAL__', gl_cards).replace('__NEWS__', news_rows) \
+   .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
 
 
 # ---------------- 推送 ----------------
@@ -897,14 +1033,16 @@ def main():
     except Exception as e:
         print('开盘速览数据获取失败:', str(e)[:100])
 
-    # 生成完整报告并拿到 Pages 链接（workflow 会把它提交到仓库）
-    link1, link2 = publish_pages(A, D)
+    # 生成三个页面并拿到 Pages 链接（workflow 会提交到仓库）
+    link1, link2, link3 = publish_pages(A, D)
     if link1:
         txt = txt + '\n\n① 完整明细（%d 只全列）：\n%s' % (A['n'], link1)
-    if link2:
-        txt = txt + '\n② 开盘速览（开盘涨停 %d 只 + 板块开盘涨幅）：\n%s' % (len(D['open_limit']), link2)
-    if link1 or link2:
-        print('报告链接:', link1, link2)
+    if link2 and D:
+        txt = txt + '\n② 开盘速览（竞价封板 %d 只 + 板块开盘涨幅）：\n%s' % (len(D['open_limit']), link2)
+    if link3:
+        txt = txt + '\n③ 开盘前热点（外盘 + 快讯）：\n%s' % link3
+    if link1 or link2 or link3:
+        print('报告链接:', link1, link2, link3)
 
     if no_push:
         print('\n[--no-push] 已跳过推送')
