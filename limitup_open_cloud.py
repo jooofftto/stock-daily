@@ -216,6 +216,136 @@ def make_text(A):
         L.append('\n判断：样本仅 %d 只，涨停基数小，统计意义有限' % n)
     return '\n'.join(L)
 
+def make_report_html(A):
+    """完整版 HTML 报告：全部个股按高开幅度分组，供 GitHub Pages 展示"""
+    n = A['n']
+    def c(v): return '#cf222e' if v >= 0 else '#1a7f37'
+    def sg(v): return '%+.2f%%' % v
+
+    def bucket(g):
+        if g >= 7: return ('高开 > 7%', '#cf222e')
+        if g >= 4: return ('高开 4% ~ 7%', '#d95a0f')
+        if g >= 1: return ('高开 1% ~ 4%', '#9a6700')
+        if g >= -1: return ('平开 ±1%', '#59636e')
+        if g >= -4: return ('低开 1% ~ 4%', '#4a9c5f')
+        return ('低开 > 4%', '#1a7f37')
+
+    groups = {}
+    for r in A['rows']:
+        k = bucket(r['gap'])[0]
+        groups.setdefault(k, []).append(r)
+
+    order = ['高开 > 7%', '高开 4% ~ 7%', '高开 1% ~ 4%', '平开 ±1%', '低开 1% ~ 4%', '低开 > 4%']
+    blocks = []
+    for name in order:
+        lst = groups.get(name) or []
+        if not lst: continue
+        col = bucket(lst[0]['gap'])[1]
+        trs = ''.join(
+          '<tr><td class="m">%s</td><td><b>%s</b></td><td class="dim">%s</td>'
+          '<td class="n">%d</td><td class="n">%.2f</td><td class="n">%.2f</td>'
+          '<td class="n" style="color:%s;font-weight:700">%s</td>'
+          '<td class="n" style="color:%s">%s</td></tr>' % (
+            r['c'], r['n'], r['b'], r['lbc'], r['open'], r['prev'],
+            c(r['gap']), sg(r['gap']), c(r.get('pct') or 0),
+            sg(r['pct']) if r.get('pct') is not None else '-')
+          for r in lst)
+        blocks.append(
+          '<h2 style="color:%s">%s <span class="cnt">%d 只 · 均 %s</span></h2>'
+          '<div class="tw"><table><thead><tr><th>代码</th><th>名称</th><th>市场</th>'
+          '<th class="n">昨连板</th><th class="n">今开</th><th class="n">昨收</th>'
+          '<th class="n">开盘涨幅</th><th class="n">当日涨跌</th></tr></thead><tbody>%s</tbody></table></div>'
+          % (col, name, len(lst), sg(sum(x['gap'] for x in lst)/len(lst)), trs))
+
+    lb = ''.join('<div class="lbi"><span>%s</span><b>%d 只</b><i style="color:%s">%s</i></div>'
+                 % (k, v[0], c(v[1]), sg(v[1]))
+                 for k, v in sorted(A['lbg'].items(),
+                    key=lambda x: {'首板':0,'2板':1,'3板+':2}.get(x[0], 9)))
+
+    return '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>昨日涨停开盘 %s</title>
+<style>
+:root{--bg:#f6f8fa;--panel:#fff;--ink:#1f2328;--sub:#59636e;--line:#d0d7de;--soft:#eaeef2}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:20px 16px 50px}
+h1{font-size:20px;font-weight:800;letter-spacing:-.3px}
+.sub{color:var(--sub);font-size:12.5px;margin:3px 0 16px}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+.kpi .v{font-size:20px;font-weight:800;font-variant-numeric:tabular-nums}
+.kpi .l{font-size:11px;color:var(--sub)}
+.lbg{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+.lbi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 12px;font-size:11.5px;color:var(--sub)}
+.lbi b{color:var(--ink);margin:0 6px}
+.lbi i{font-style:normal;font-weight:800}
+h2{font-size:14px;font-weight:750;margin:20px 0 7px}
+h2 .cnt{font-size:11.5px;font-weight:400;color:var(--sub)}
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:9px}
+table{width:100%;border-collapse:collapse;font-size:12px;background:var(--panel);min-width:520px}
+th{background:#f2f5f8;text-align:left;padding:6px 9px;font-size:11px;color:#424a53;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:5px 9px;border-bottom:1px solid #eef1f4;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+.n{text-align:right;font-variant-numeric:tabular-nums}
+.m{font-family:Consolas,monospace;font-size:11px;color:#8b949e}
+.dim{color:#8b949e;font-size:11px}
+.note{background:#fffdf5;border:1px solid #e8dfb8;border-left:4px solid #9a6700;border-radius:8px;
+padding:11px 14px;margin:18px 0;font-size:12px;line-height:1.8}
+footer{margin-top:26px;padding-top:14px;border-top:1px solid var(--line);font-size:11px;color:var(--sub);line-height:1.7}
+@media(max-width:640px){.kpis{grid-template-columns:repeat(2,1fr)}}
+</style></head><body><div class="wrap">
+<h1>昨日涨停股 · 今日开盘</h1>
+<div class="sub">__YDAY__ 涨停 __N__ 只 → __TDAY__ 开盘表现（完整明细）</div>
+<div class="kpis">
+  <div class="kpi"><div class="v" style="color:__AVGC__">__AVG__</div><div class="l">开盘平均涨幅</div></div>
+  <div class="kpi"><div class="v" style="color:__MEDC__">__MED__</div><div class="l">开盘涨幅中位数</div></div>
+  <div class="kpi"><div class="v" style="color:#cf222e">__HIN__</div><div class="l">高开 ≥+1%</div></div>
+  <div class="kpi"><div class="v" style="color:#1a7f37">__LON__</div><div class="l">低开</div></div>
+</div>
+<div class="lbg">__LB__</div>
+__BLOCKS__
+<div class="note"><b>怎么读：</b>开盘平均涨幅是昨日涨停股的整体溢价，≥+2% 说明接力氛围好，≤0% 说明打板者普遍亏损。
+高开≥4% 的票若开盘后快速回落多为出货；低开票里若属当日主线且昨日是首板，常是错杀低吸机会。
+按连板分组的均值最有信息量：3 板以上明显低于首板，说明高位接力断路。</div>
+<footer>数据源：东方财富涨停池 / 历史行情接口 ｜ 开盘涨幅 =（今开 − 昨收）÷ 昨收<br>
+生成时间 __GEN__ ｜ 不构成投资建议</footer>
+</div></body></html>'''.replace('__YDAY__', A['yday']).replace('__TDAY__', A['tday']) \
+   .replace('__N__', str(n)) \
+   .replace('__AVG__', sg(A['avg'])).replace('__AVGC__', c(A['avg'])) \
+   .replace('__MED__', sg(A['median'])).replace('__MEDC__', c(A['median'])) \
+   .replace('__HIN__', '%d 只' % A['hi']).replace('__LON__', '%d 只' % A['lo']) \
+   .replace('__LB__', lb).replace('__BLOCKS__', '\n'.join(blocks)) \
+   .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
+
+
+def publish_pages(A):
+    """把完整报告写入 docs/，返回可访问链接（需 workflow 提交 + 已开启 Pages）"""
+    try:
+        root = os.path.dirname(os.path.abspath(__file__))
+        docs = os.path.join(root, 'docs')
+        os.makedirs(docs, exist_ok=True)
+        html = make_report_html(A)
+        fn = A['tday'] + '.html'
+        open(os.path.join(docs, fn), 'w', encoding='utf-8').write(html)
+        open(os.path.join(docs, 'index.html'), 'w', encoding='utf-8').write(html)
+        # 历史索引
+        files = sorted([f for f in os.listdir(docs) if f.endswith('.html') and f != 'index.html'], reverse=True)
+        items = ''.join('<li><a href="%s">%s</a></li>' % (f, f.replace('.html','')) for f in files[:60])
+        open(os.path.join(docs, 'list.html'), 'w', encoding='utf-8').write(
+            '<!DOCTYPE html><meta charset="utf-8"><title>历史报告</title>'
+            '<body style="font-family:system-ui;padding:20px;line-height:2"><h2>历史报告</h2><ul>%s</ul></body>' % items)
+        print('报告已写入 docs/%s' % fn)
+
+        repo = os.environ.get('GITHUB_REPOSITORY', '').strip()
+        if '/' in repo:
+            owner, name = repo.split('/')[:2]
+            return 'https://%s.github.io/%s/%s' % (owner.lower(), name, fn)
+    except Exception as e:
+        print('发布报告失败:', str(e)[:100])
+    return ''
+
+
 # ---------------- 推送 ----------------
 def make_mail_html(A):
     """HTML 邮件：用 table 布局（邮件客户端不认 flex/grid），红涨绿跌"""
@@ -549,6 +679,13 @@ def main():
 
     txt = make_text(A)
     print(txt)
+
+    # 生成完整版报告并拿到 Pages 链接（workflow 会把它提交到仓库）
+    link = publish_pages(A)
+    if link:
+        txt = txt + '\n\n完整明细（%d 只全列）：\n%s' % (A['n'], link)
+        print('报告链接:', link)
+
     if no_push:
         print('\n[--no-push] 已跳过推送')
         return
