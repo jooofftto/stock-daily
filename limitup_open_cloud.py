@@ -5,15 +5,25 @@
 与本地版区别：
   1. 强制使用北京时间（GitHub runner 是 UTC，不处理会导致「今日」判断错一天）
   2. 无本地缓存，纯内存运行
-  3. 结果推送到微信（PushPlus 或 Server酱），通过环境变量传 token
+  3. 结果推送到邮箱（SMTP），也兼容 PushPlus / Server酱
   4. 失败时也推送一条，避免「没收到消息却不知道挂了」
 
-环境变量：
-  PUSHPLUS_TOKEN     PushPlus 的 token（pushplus.plus 注册后获取）
-  SERVERCHAN_KEY     Server酱 SendKey（可选，二选一）
-  GITHUB_REPOSITORY  自动注入，用于生成报告链接（可选）
+环境变量（任选一组）：
+  邮件（推荐，无需实名）：
+    MAIL_USER         发件邮箱，如 yourname@qq.com
+    MAIL_PASS         SMTP 授权码（不是登录密码）
+    MAIL_TO           收件邮箱，留空则发给 MAIL_USER 自己
+    MAIL_HOST/MAIL_PORT  可选，留空按邮箱后缀自动识别
+  微信：
+    PUSHPLUS_TOKEN    PushPlus 的 token
+    SERVERCHAN_KEY    Server酱 SendKey
 """
 import json, os, ssl, sys, time, urllib.request, urllib.parse
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.header import Header
+from email.utils import formataddr
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
@@ -58,6 +68,13 @@ def prev_trading_day(d):
     for _ in range(15):
         x -= timedelta(days=1)
         s = x.strftime('%Y%m%d')
+        if is_trading_day(s): return s
+    return None
+
+def latest_trading_day():
+    d = datetime.now(BJ)
+    for i in range(15):
+        s = (d - timedelta(days=i)).strftime('%Y%m%d')
         if is_trading_day(s): return s
     return None
 
@@ -200,8 +217,258 @@ def make_text(A):
     return '\n'.join(L)
 
 # ---------------- 推送 ----------------
-def push(title, content):
-    ok = []
+def make_mail_html(A):
+    """HTML 邮件：用 table 布局（邮件客户端不认 flex/grid），红涨绿跌"""
+    n = A['n']
+    def c(v): return '#cf222e' if v >= 0 else '#1a7f37'
+    def sgn(v): return ('%+.2f%%' % v)
+    lb = ''.join(
+      '<td style="padding:6px 10px;text-align:center;border-right:1px solid #eaeef2">'
+      '<div style="font-size:11px;color:#59636e">%s</div>'
+      '<div style="font-size:15px;font-weight:700;color:#1f2328">%d 只</div>'
+      '<div style="font-size:12px;font-weight:700;color:%s">%s</div></td>'
+      % (k, v[0], c(v[1]), sgn(v[1]))
+      for k, v in sorted(A['lbg'].items(), key=lambda x: {'首板':0,'2板':1,'3板+':2}.get(x[0], 9)))
+
+    def rows(lst):
+        out = []
+        for i, r in enumerate(lst):
+            bg = '#ffffff' if i % 2 == 0 else '#fafbfc'
+            out.append(
+              '<tr style="background:%s">'
+              '<td style="padding:6px 10px;font-size:12px;color:#1f2328;border-bottom:1px solid #eef1f4">%s</td>'
+              '<td style="padding:6px 10px;font-size:11px;color:#8b949e;border-bottom:1px solid #eef1f4">%s</td>'
+              '<td style="padding:6px 10px;font-size:13px;font-weight:700;color:%s;text-align:right;border-bottom:1px solid #eef1f4">%s</td>'
+              '<td style="padding:6px 10px;font-size:12px;color:#59636e;text-align:right;border-bottom:1px solid #eef1f4">%.2f</td>'
+              '</tr>' % (bg, r['n'], r['b'], c(r['gap']), sgn(r['gap']), r['open']))
+        return ''.join(out)
+
+    hi_rows = rows(A['rows'][:10])
+    lo_rows = rows(A['rows'][-5:][::-1])
+
+    judge = ('接力氛围偏强，可参与主线核心' if A['avg'] >= 2 else
+             ('溢价中性，谨慎追高' if A['avg'] >= 0 else '打板者普遍亏损，次日慎接')) if n >= 20 \
+            else ('样本仅 %d 只，涨停基数小，统计意义有限' % n)
+
+    return '''<div style="background:#f6f8fa;padding:18px 10px;font-family:-apple-system,BlinkMacSystemFont,'Microsoft YaHei',sans-serif">
+<div style="max-width:660px;margin:0 auto">
+
+  <div style="background:#fff;border:1px solid #d0d7de;border-radius:12px;padding:18px 20px;margin-bottom:12px">
+    <div style="font-size:19px;font-weight:800;color:#1f2328;letter-spacing:-.4px">昨日涨停股 · 今日开盘</div>
+    <div style="font-size:12.5px;color:#59636e;margin-top:3px">__YDAY__ 涨停 __N__ 只 → __TDAY__ 开盘表现</div>
+
+    <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:14px;border-collapse:collapse">
+      <tr>
+        <td style="padding:10px;text-align:center;background:#fafbfc;border-radius:8px;width:25%">
+          <div style="font-size:20px;font-weight:800;color:__AVGC__">__AVG__</div>
+          <div style="font-size:11px;color:#59636e">开盘平均</div></td>
+        <td style="width:6px"></td>
+        <td style="padding:10px;text-align:center;background:#fafbfc;border-radius:8px;width:25%">
+          <div style="font-size:20px;font-weight:800;color:__MEDC__">__MED__</div>
+          <div style="font-size:11px;color:#59636e">中位数</div></td>
+        <td style="width:6px"></td>
+        <td style="padding:10px;text-align:center;background:#fafbfc;border-radius:8px;width:25%">
+          <div style="font-size:20px;font-weight:800;color:#cf222e">__HIN__</div>
+          <div style="font-size:11px;color:#59636e">高开≥1%</div></td>
+        <td style="width:6px"></td>
+        <td style="padding:10px;text-align:center;background:#fafbfc;border-radius:8px;width:25%">
+          <div style="font-size:20px;font-weight:800;color:#1a7f37">__LON__</div>
+          <div style="font-size:11px;color:#59636e">低开</div></td>
+      </tr>
+    </table>
+  </div>
+
+  <div style="background:#fff;border:1px solid #d0d7de;border-radius:12px;padding:14px 16px;margin-bottom:12px">
+    <div style="font-size:12px;color:#59636e;margin-bottom:8px">按连板分组</div>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse"><tr>__LB__</tr></table>
+  </div>
+
+  <div style="background:#fff;border:1px solid #d0d7de;border-radius:12px;padding:14px 16px;margin-bottom:12px">
+    <div style="font-size:13px;font-weight:700;color:#cf222e;margin-bottom:6px">开盘涨幅前 10</div>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">
+      <tr style="background:#f2f5f8">
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700">名称</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700">市场</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700;text-align:right">开盘涨幅</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700;text-align:right">开盘价</td>
+      </tr>
+      __HROWS__
+    </table>
+  </div>
+
+  <div style="background:#fff;border:1px solid #d0d7de;border-radius:12px;padding:14px 16px;margin-bottom:12px">
+    <div style="font-size:13px;font-weight:700;color:#1a7f37;margin-bottom:6px">低开前 5</div>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">
+      <tr style="background:#f2f5f8">
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700">名称</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700">市场</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700;text-align:right">开盘涨幅</td>
+        <td style="padding:6px 10px;font-size:11px;color:#424a53;font-weight:700;text-align:right">开盘价</td>
+      </tr>
+      __LOROWS__
+    </table>
+  </div>
+
+  <div style="background:#fffdf5;border:1px solid #e8dfb8;border-left:4px solid #9a6700;border-radius:8px;padding:12px 15px;font-size:13px;color:#3d444d;line-height:1.7">
+    <b>判断：</b>__JUDGE__<br>
+    <span style="font-size:11.5px;color:#59636e">参考：平均开盘涨幅 ≥+2% 接力强；0~+2% 中性；&lt;0 打板者普遍亏损。高开≥4% 若开盘后快速回落多为出货。</span>
+  </div>
+
+  <div style="text-align:center;font-size:11px;color:#8b949e;margin-top:14px;line-height:1.7">
+    数据源：东方财富公开接口 ｜ 开盘涨幅 =（今开 − 昨收）÷ 昨收<br>
+    自动生成，不构成投资建议
+  </div>
+</div></div>'''.replace('__YDAY__', A['yday']).replace('__TDAY__', A['tday']) \
+   .replace('__N__', str(n)) \
+   .replace('__AVG__', sgn(A['avg'])).replace('__AVGC__', c(A['avg'])) \
+   .replace('__MED__', sgn(A['median'])).replace('__MEDC__', c(A['median'])) \
+   .replace('__HIN__', '%d 只' % A['hi']).replace('__LON__', '%d 只' % A['lo']) \
+   .replace('__LB__', lb).replace('__HROWS__', hi_rows).replace('__LOROWS__', lo_rows) \
+   .replace('__JUDGE__', judge)
+
+
+def _send_mail(subject, text, html):
+    user = os.environ.get('MAIL_USER', '').strip()
+    pwd = os.environ.get('MAIL_PASS', '').strip()
+    if not user or not pwd:
+        return '邮件:未配置', False
+    to = os.environ.get('MAIL_TO', '').strip() or user
+    host = os.environ.get('MAIL_HOST', '').strip()
+    try:
+        port = int(os.environ.get('MAIL_PORT', '0') or 0)
+    except Exception:
+        port = 0
+    if not host:
+        domain = user.split('@')[-1].lower()
+        M = {'qq.com': ('smtp.qq.com', 465), 'foxmail.com': ('smtp.qq.com', 465),
+             'vip.qq.com': ('smtp.qq.com', 465),
+             '163.com': ('smtp.163.com', 465), '126.com': ('smtp.126.com', 465),
+             'yeah.net': ('smtp.yeah.net', 465), 'sina.com': ('smtp.sina.com', 465),
+             '139.com': ('smtp.139.com', 465), 'aliyun.com': ('smtp.aliyun.com', 465),
+             'gmail.com': ('smtp.gmail.com', 587),
+             'outlook.com': ('smtp.office365.com', 587), 'hotmail.com': ('smtp.office365.com', 587)}
+        host, port = M.get(domain, ('smtp.' + domain, 465))
+    if not port: port = 465
+
+    msg = MIMEMultipart('alternative')
+    msg['Subject'] = Header(subject, 'utf-8')
+    msg['From'] = formataddr((str(Header('涨停开盘监控', 'utf-8')), user))
+    msg['To'] = to
+    msg.attach(MIMEText(text, 'plain', 'utf-8'))
+    if html:
+        msg.attach(MIMEText(html, 'html', 'utf-8'))
+    try:
+        if port == 465:
+            s = smtplib.SMTP_SSL(host, port, timeout=30)
+        else:
+            s = smtplib.SMTP(host, port, timeout=30)
+            s.starttls()
+        s.login(user, pwd)
+        s.sendmail(user, [to], msg.as_string())
+        s.quit()
+        return '邮件:已发至 %s' % to, True
+    except Exception as e:
+        return '邮件失败:%s' % str(e)[:90], False
+
+
+def _send_webhooks(title, text):
+    """Bark / ntfy / 企业微信 / 钉钉 / 飞书 / Telegram —— 配了哪个就发哪个"""
+    out = []
+    q = urllib.parse.quote
+
+    # Bark（iOS，装 App 拿一个 key，零注册）
+    bark = os.environ.get('BARK_KEY', '').strip()
+    if bark:
+        try:
+            if bark.startswith('http'):
+                url = bark.rstrip('/')
+            else:
+                url = 'https://api.day.app/' + bark
+            data = json.dumps({'title': title, 'body': text, 'group': '涨停监控',
+                               'icon': ''}).encode('utf-8')
+            req = urllib.request.Request(url, data=data,
+                                         headers={'Content-Type': 'application/json'})
+            r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
+            ok = r.get('code') == 200
+            out.append(('Bark:%s' % ('已送达' if ok else r.get('message')), ok))
+        except Exception as e:
+            out.append(('Bark失败:%s' % str(e)[:60], False))
+
+    # ntfy（全平台，网页/APP 都能看，零注册）
+    topic = os.environ.get('NTFY_TOPIC', '').strip()
+    if topic:
+        try:
+            base = os.environ.get('NTFY_SERVER', 'https://ntfy.sh').strip().rstrip('/')
+            # 中文标题不走 header（避免编码问题），直接放进正文首行
+            req = urllib.request.Request(
+                '%s/%s' % (base, q(topic)),
+                data=(title + '\n\n' + text).encode('utf-8'),
+                headers={'Tags': 'chart_with_upwards_trend', 'Priority': 'default'})
+            urllib.request.urlopen(req, timeout=20, context=ctx).read()
+            out.append(('ntfy:%s' % topic, True))
+        except Exception as e:
+            out.append(('ntfy失败:%s' % str(e)[:60], False))
+
+    # 企业微信群机器人
+    wx = os.environ.get('WECOM_WEBHOOK', '').strip()
+    if wx:
+        try:
+            data = json.dumps({'msgtype': 'text', 'text': {'content': title + '\n' + text}}).encode('utf-8')
+            req = urllib.request.Request(wx, data=data, headers={'Content-Type': 'application/json'})
+            r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
+            ok = r.get('errcode') == 0
+            out.append(('企业微信:%s' % ('已送达' if ok else r.get('errmsg')), ok))
+        except Exception as e:
+            out.append(('企业微信失败:%s' % str(e)[:60], False))
+
+    # 钉钉群机器人
+    dd = os.environ.get('DINGTALK_WEBHOOK', '').strip()
+    if dd:
+        try:
+            data = json.dumps({'msgtype': 'text', 'text': {'content': title + '\n' + text}}).encode('utf-8')
+            req = urllib.request.Request(dd, data=data, headers={'Content-Type': 'application/json'})
+            r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
+            ok = r.get('errcode') == 0
+            out.append(('钉钉:%s' % ('已送达' if ok else r.get('errmsg')), ok))
+        except Exception as e:
+            out.append(('钉钉失败:%s' % str(e)[:60], False))
+
+    # 飞书群机器人
+    fs = os.environ.get('FEISHU_WEBHOOK', '').strip()
+    if fs:
+        try:
+            data = json.dumps({'msg_type': 'text', 'content': {'text': title + '\n' + text}}).encode('utf-8')
+            req = urllib.request.Request(fs, data=data, headers={'Content-Type': 'application/json'})
+            r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
+            ok = (r.get('code') == 0) or (r.get('StatusCode') == 0)
+            out.append(('飞书:%s' % ('已送达' if ok else r.get('msg')), ok))
+        except Exception as e:
+            out.append(('飞书失败:%s' % str(e)[:60], False))
+
+    # Telegram Bot
+    tg_token = os.environ.get('TELEGRAM_TOKEN', '').strip()
+    tg_chat = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
+    if tg_token and tg_chat:
+        try:
+            data = json.dumps({'chat_id': tg_chat, 'text': title + '\n' + text}).encode('utf-8')
+            req = urllib.request.Request('https://api.telegram.org/bot%s/sendMessage' % tg_token,
+                                         data=data, headers={'Content-Type': 'application/json'})
+            r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
+            out.append(('Telegram:%s' % ('已送达' if r.get('ok') else '失败'), bool(r.get('ok'))))
+        except Exception as e:
+            out.append(('Telegram失败:%s' % str(e)[:60], False))
+
+    return out
+
+
+def push(title, content, html=None):
+    """返回 (结果描述, 是否至少成功一个渠道)"""
+    ok, hit = [], False
+    d, h = _send_mail(title, content, html)
+    if not d.startswith('邮件:未配置'):
+        ok.append(d); hit = hit or h
+    for desc, good in _send_webhooks(title, content):
+        ok.append(desc); hit = hit or good
     token = os.environ.get('PUSHPLUS_TOKEN', '').strip()
     if token:
         try:
@@ -211,6 +478,7 @@ def push(title, content):
                                          headers={'Content-Type': 'application/json'})
             r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
             ok.append('PushPlus:%s' % r.get('msg'))
+            hit = hit or (r.get('code') == 200)
         except Exception as e:
             ok.append('PushPlus失败:%s' % str(e)[:60])
     key = os.environ.get('SERVERCHAN_KEY', '').strip()
@@ -220,35 +488,77 @@ def push(title, content):
             req = urllib.request.Request('https://sctapi.ftqq.com/%s.send' % key, data=body)
             r = json.loads(urllib.request.urlopen(req, timeout=20, context=ctx).read().decode('utf-8'))
             ok.append('ServerChan:%s' % r.get('message'))
+            hit = hit or (r.get('code') == 0)
         except Exception as e:
             ok.append('ServerChan失败:%s' % str(e)[:60])
     if not ok:
-        ok.append('未配置推送渠道（缺少 PUSHPLUS_TOKEN / SERVERCHAN_KEY）')
-    return ' | '.join(ok)
+        ok.append('未配置推送渠道')
+    return ' | '.join(ok), hit
 
 # ---------------- main ----------------
 def main():
-    today = today_bj()
-    print('北京日期:', today, '交易日:', is_trading_day(today))
-    if not is_trading_day(today):
-        print('今天不是交易日，跳过')
-        return
+    no_push = '--no-push' in sys.argv          # 本地只看数据、不推送
+    CHANNELS = [
+        ('MAIL_USER', 'MAIL_PASS'), ('BARK_KEY',), ('NTFY_TOPIC',),
+        ('WECOM_WEBHOOK',), ('DINGTALK_WEBHOOK',), ('FEISHU_WEBHOOK',),
+        ('TELEGRAM_TOKEN', 'TELEGRAM_CHAT_ID'), ('PUSHPLUS_TOKEN',), ('SERVERCHAN_KEY',),
+    ]
+    has_channel = any(all(os.environ.get(k, '').strip() for k in grp) for grp in CHANNELS)
 
-    yday = prev_trading_day(today)
-    now = datetime.now(BJ)
-    live = (now.hour * 100 + now.minute) >= 925      # 9:25 后视为已有开盘价
+    if not has_channel and not no_push:
+        print('!! 未检测到任何推送渠道，请任选一个配置：')
+        print('   Bark（iOS）      BARK_KEY')
+        print('   ntfy（全平台）    NTFY_TOPIC')
+        print('   企业微信机器人    WECOM_WEBHOOK')
+        print('   钉钉机器人        DINGTALK_WEBHOOK')
+        print('   飞书机器人        FEISHU_WEBHOOK')
+        print('   邮件             MAIL_USER / MAIL_PASS / MAIL_TO')
+        print('   微信             PUSHPLUS_TOKEN')
+        print('   本地只查看数据可加 --no-push 参数')
+        sys.exit(1)
 
-    print('昨日:', yday, '今日:', today, '实时模式:', live)
-    A = analyze(yday, today, live)
+    force = '--force' in sys.argv            # 强制测试：非交易日也发一次
+    if force:
+        tday = latest_trading_day()
+        if not tday:
+            print('!! 找不到最近交易日'); sys.exit(1)
+        yday = prev_trading_day(tday)
+        live = False
+        print('[--force] 强制测试模式：%s 涨停 → %s 开盘（历史数据）' % (yday, tday))
+    else:
+        today = today_bj()
+        print('北京日期:', today, '交易日:', is_trading_day(today))
+        if not is_trading_day(today):
+            print('今天不是交易日，跳过（不推送）')
+            print('   想现在测试可加 --force 参数')
+            return
+        tday = today
+        yday = prev_trading_day(today)
+        now = datetime.now(BJ)
+        live = (now.hour * 100 + now.minute) >= 925      # 9:25 后视为已有开盘价
+
+    print('昨日:', yday, '今日:', tday, '实时模式:', live)
+    A = analyze(yday, tday, live)
 
     if not A:
-        msg = '【昨日涨停开盘监控】%s 数据获取失败\n昨日涨停池为空或行情接口异常，请检查。' % today
-        print(msg); print(push('涨停开盘监控-失败', msg))
+        msg = '【昨日涨停开盘监控】%s 数据获取失败\n昨日涨停池为空或行情接口异常，请检查。' % tday
+        print(msg)
+        if not no_push:
+            print('推送:', push('涨停开盘监控-失败', msg)[0])
         sys.exit(1)
 
     txt = make_text(A)
     print(txt)
-    print('推送:', push('昨日涨停开盘 %s' % today, txt))
+    if no_push:
+        print('\n[--no-push] 已跳过推送')
+        return
+    # 主题带关键数字，手机锁屏就能看到结论
+    subject = '昨日涨停开盘 %s｜平均%+.2f%% 高开%d只' % (A['tday'], A['avg'], A['hi'])
+    desc, hit = push(subject, txt, make_mail_html(A))
+    print('推送:', desc)
+    if not hit:
+        print('!! 所有渠道推送失败，请检查邮箱授权码 / token')
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()
