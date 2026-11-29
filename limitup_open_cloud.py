@@ -54,7 +54,31 @@ def board(c):
     return '主板'
 
 # ---------------- 交易日 ----------------
+_CAL = {'days': set(), 'at': 0.0}
+
+def _calendar(days=45):
+    """一次请求取近 N 个交易日的日期集合，之后全走内存。
+    原先 prev_trading_day 在长假期间会连发 8~12 个单日请求。"""
+    if _CAL['days'] and time.time() - _CAL['at'] < 1800:
+        return _CAL['days']
+    raw = _get('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.000001'
+               '&fields1=f1,f2&fields2=f51&klt=101&fqt=1&lmt=%d' % days)
+    if raw:
+        try:
+            ks = (json.loads(raw).get('data') or {}).get('klines') or []
+            got = {k.split(',')[0].replace('-', '') for k in ks if k}
+            if got:
+                _CAL['days'] = got
+                _CAL['at'] = time.time()
+        except Exception as e:
+            print('交易日历解析失败:', str(e)[:80])
+    return _CAL['days']
+
 def is_trading_day(d):
+    cal = _calendar()
+    if cal:
+        return d in cal
+    # 兜底：日历整体拿不到时退回单日查询
     raw = _get('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.000001'
                '&fields1=f1,f2&fields2=f51,f53&klt=101&fqt=1&beg=%s&end=%s' % (d, d))
     if not raw: return False
@@ -65,17 +89,21 @@ def is_trading_day(d):
 
 def prev_trading_day(d):
     x = datetime.strptime(d, '%Y%m%d')
-    for _ in range(15):
+    cal = _calendar()
+    for _ in range(30):
         x -= timedelta(days=1)
-        s = x.strftime('%Y%m%d')
-        if is_trading_day(s): return s
+        k = x.strftime('%Y%m%d')
+        if (k in cal) if cal else is_trading_day(k):
+            return k
     return None
 
 def latest_trading_day():
     d = datetime.now(BJ)
-    for i in range(15):
-        s = (d - timedelta(days=i)).strftime('%Y%m%d')
-        if is_trading_day(s): return s
+    cal = _calendar()
+    for i in range(30):
+        k = (d - timedelta(days=i)).strftime('%Y%m%d')
+        if (k in cal) if cal else is_trading_day(k):
+            return k
     return None
 
 def today_bj():
@@ -347,6 +375,21 @@ def publish_pages(A, D=None):
         except Exception as e:
             print('开盘前热点生成失败:', str(e)[:100])
 
+        # 清理过期报告：按日期前缀分组，只留最近 45 个交易日
+        try:
+            dates = sorted({f[:8] for f in os.listdir(docs)
+                            if len(f) > 8 and f[:8].isdigit() and f.endswith('.html')})
+            for d0 in dates[:-45]:
+                for f in [x for x in os.listdir(docs) if x.startswith(d0)]:
+                    try:
+                        os.remove(os.path.join(docs, f))
+                    except OSError:
+                        pass
+            if len(dates) > 45:
+                print('已清理过期报告 %d 个交易日' % (len(dates) - 45))
+        except Exception as e:
+            print('清理过期报告失败:', str(e)[:80])
+
         files = sorted([f for f in os.listdir(docs) if f.endswith('.html')
                         and f not in ('index.html', 'list.html')], reverse=True)
         items = ''.join('<li><a href="%s">%s</a></li>' % (f, f.replace('.html', '')) for f in files[:60])
@@ -367,16 +410,6 @@ def publish_pages(A, D=None):
 
 
 # ---------------- 开盘速览：开盘涨停股 + 板块开盘涨幅 ----------------
-def _limit_ratio(code, name):
-    """涨停幅度：ST 主板 5%，双创 20%，北交所 30%，其余 10%（仅用于展示说明）"""
-    nm = (name or '').upper()
-    is_st = 'ST' in nm
-    if code.startswith(('300', '301', '688', '689')):
-        return 0.20
-    if code.startswith(('8', '4', '92')):
-        return 0.30
-    return 0.05 if is_st else 0.10
-
 def _open_limit_ratio(o, pc):
     """开盘价是否等于某一档理论涨停价。返回命中的档位，未命中返回 None。
     不依赖 ST 标识判断——低价股四舍五入后涨幅会偏离名义值，用价格比对最准。"""
@@ -386,13 +419,7 @@ def _open_limit_ratio(o, pc):
             return r
     return None
 
-def _board(code):
-    if code.startswith(('688', '689')): return '科创'
-    if code.startswith(('300', '301')): return '创业'
-    if code.startswith(('8', '4', '92')): return '北交'
-    return '主板'
-
-def fetch_open_board(tday):
+def fetch_openboard(tday):
     """开盘速览数据。
     开盘涨停的判定（全市场扫描，含开板个股）：
       ① 开盘价 == 当日最高价（开盘即涨停时，盘中不可能出现更高价）
@@ -446,7 +473,7 @@ def fetch_open_board(tday):
         # 是否收盘仍封住：直接比价格，不依赖涨停池（池子不收 ST 等特殊标的）
         held = isinstance(last, (int, float)) and abs(last - limit_price) < 0.005
         open_limit.append({
-            'c': c, 'n': nm, 'b': _board(c), 'hy': hy,
+            'c': c, 'n': nm, 'b': board(c), 'hy': hy,
             'open': o, 'prev': pc, 'gap': gap, 'lim_pct': round(hit_ratio * 100),
             'last': last,
             'held': held,                                            # 收盘是否仍在涨停价
@@ -1001,8 +1028,9 @@ def main():
         print('[--force] 强制测试模式：%s 涨停 → %s 开盘（历史数据）' % (yday, tday))
     else:
         today = today_bj()
-        print('北京日期:', today, '交易日:', is_trading_day(today))
-        if not is_trading_day(today):
+        td = is_trading_day(today)
+        print('北京日期:', today, '交易日:', td)
+        if not td:
             print('今天不是交易日，跳过（不推送）')
             print('   想现在测试可加 --force 参数')
             return
@@ -1027,7 +1055,7 @@ def main():
     # 开盘速览（开盘涨停股 + 板块开盘涨幅）
     D = None
     try:
-        D = fetch_open_board(tday)
+        D = fetch_openboard(tday)
         print('开盘速览：竞价封板 %d 只（当日涨停池 %d 只），行业 %d 个，板块 %d 个'
               % (len(D['open_limit']), D.get('pool_n', 0), len(D['hy_gap']), len(D['sec'])))
     except Exception as e:
@@ -1056,4 +1084,19 @@ def main():
         sys.exit(1)
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        print(tb)
+        # 主流程崩溃时也发一条，避免「没收到消息却不知道挂了」
+        if '--no-push' not in sys.argv:
+            try:
+                d, _ = push('涨停监控-异常退出', '脚本崩溃：%s\n\n%s' % (str(e)[:200], tb[-800:]))
+                print('异常通知:', d)
+            except Exception as pe:
+                print('异常通知也发送失败:', str(pe)[:120])
+        sys.exit(1)
