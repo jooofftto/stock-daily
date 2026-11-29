@@ -1,12 +1,22 @@
-name: 昨日涨停开盘监控
+name: 早盘监控与涨停抢筹扫描
 
 on:
   schedule:
     # GitHub Actions 使用 UTC 时间；北京时间 9:26 = UTC 01:26
     # 平台有 3~15 分钟排队延迟，实际执行约在北京时间 9:30-9:45，此时开盘价已稳定
     - cron: '26 1 * * 1-5'
+    # 北京时间 9:35 = UTC 01:35 —— 抢筹扫描必须晚于 9:35，才能看到 9:26-9:35 谁先封板
+    - cron: '35 1 * * 1-5'
   workflow_dispatch:      # 支持手动触发
     inputs:
+      mode:
+        description: '手动触发跑哪个任务'
+        required: false
+        default: 'open'
+        type: choice
+        options:
+          - 'open'        # 昨日涨停开盘监控
+          - 'scan'        # 涨停抢筹扫描
       force:
         description: '强制测试：非交易日也发一次（用最近交易日数据）'
         required: false
@@ -18,6 +28,11 @@ on:
 
 permissions:
   contents: write        # 需要写权限，才能把报告提交到 docs/ 触发 Pages 部署
+
+# 两次运行可能重叠，排队执行避免 git push 打架
+concurrency:
+  group: docs-publish
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -39,7 +54,7 @@ jobs:
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'ztopen-95uk1meqk8' }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
@@ -47,11 +62,17 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          # 抢筹扫描用：报告发布到 Pages 后的访问根地址
+          PAGES_URL: https://jooofftto.github.io/stock-daily
         run: |
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "${{ inputs.mode }}" = "scan" ] || [ "${{ github.event.schedule }}" = "35 1 * * 1-5" ]; then
+            echo "== 涨停抢筹扫描 =="
+            python scan_limitup.py
+          elif [ "${{ inputs.force }}" = "true" ]; then
             echo "== 强制测试模式 =="
             python limitup_open_cloud.py --force
           else
+            echo "== 昨日涨停开盘监控 =="
             python limitup_open_cloud.py
           fi
 
@@ -62,8 +83,15 @@ jobs:
           git add docs/ 2>/dev/null || true
           if git diff --staged --quiet; then
             echo "报告无变化，跳过提交"
-          else
-            git commit -m "报告 $(TZ=Asia/Shanghai date +%Y-%m-%d)"
-            git push
-            echo "已提交到 docs/，Pages 将在 1-2 分钟内更新"
+            exit 0
           fi
+          git commit -m "报告 $(TZ=Asia/Shanghai date +%Y-%m-%d\ %H:%M)"
+          for i in 1 2 3; do
+            if git push; then
+              echo "已提交到 docs/，Pages 将在 1-2 分钟内更新"
+              break
+            fi
+            echo "push 冲突，rebase 重试 $i"
+            git pull --rebase --autostash || true
+            sleep 3
+          done
