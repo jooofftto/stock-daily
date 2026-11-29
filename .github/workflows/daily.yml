@@ -1,0 +1,30 @@
+name: 昨日涨停开盘监控
+
+on:
+  schedule:
+    # GitHub Actions 使用 UTC 时间；北京时间 9:26 = UTC 01:26
+    # 平台有 3~15 分钟排队延迟，实际执行约在北京时间 9:30-9:45，此时开盘价已稳定
+    - cron: '26 1 * * 1-5'
+  workflow_dispatch:      # 支持手动触发，方便测试
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 抓取并推送
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+        run: python limitup_open_cloud.py
