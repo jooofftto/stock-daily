@@ -54,7 +54,7 @@ jobs:
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'ztopen-95uk1meqk8' }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
