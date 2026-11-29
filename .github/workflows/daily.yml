@@ -5,7 +5,16 @@ on:
     # GitHub Actions 使用 UTC 时间；北京时间 9:26 = UTC 01:26
     # 平台有 3~15 分钟排队延迟，实际执行约在北京时间 9:30-9:45，此时开盘价已稳定
     - cron: '26 1 * * 1-5'
-  workflow_dispatch:      # 支持手动触发，方便测试
+  workflow_dispatch:      # 支持手动触发
+    inputs:
+      force:
+        description: '强制测试：非交易日也发一次（用最近交易日数据）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -16,15 +25,32 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: 拉取代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 准备 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: 抓取并推送
         env:
+          # 任选一个或多个配置，配了哪个就发哪个；未配置的为空、自动跳过
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASS: ${{ secrets.MAIL_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
-        run: python limitup_open_cloud.py
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "== 强制测试模式 =="
+            python limitup_open_cloud.py --force
+          else
+            python limitup_open_cloud.py
+          fi
