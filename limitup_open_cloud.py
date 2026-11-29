@@ -319,8 +319,9 @@ __BLOCKS__
    .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
 
 
-def publish_pages(A):
-    """把完整报告写入 docs/，返回可访问链接（需 workflow 提交 + 已开启 Pages）"""
+def publish_pages(A, D=None):
+    """把完整报告写入 docs/，返回 (昨日涨停开盘链接, 开盘速览链接)"""
+    link1 = link2 = ''
     try:
         root = os.path.dirname(os.path.abspath(__file__))
         docs = os.path.join(root, 'docs')
@@ -329,21 +330,228 @@ def publish_pages(A):
         fn = A['tday'] + '.html'
         open(os.path.join(docs, fn), 'w', encoding='utf-8').write(html)
         open(os.path.join(docs, 'index.html'), 'w', encoding='utf-8').write(html)
-        # 历史索引
-        files = sorted([f for f in os.listdir(docs) if f.endswith('.html') and f != 'index.html'], reverse=True)
-        items = ''.join('<li><a href="%s">%s</a></li>' % (f, f.replace('.html','')) for f in files[:60])
+        print('报告已写入 docs/%s' % fn)
+
+        if D:
+            ofn = A['tday'] + '_open.html'
+            open(os.path.join(docs, ofn), 'w', encoding='utf-8').write(make_open_html(D, A['yday'], A['tday']))
+            print('开盘速览已写入 docs/%s（开盘涨停 %d 只）' % (ofn, len(D['open_limit'])))
+
+        files = sorted([f for f in os.listdir(docs) if f.endswith('.html')
+                        and f not in ('index.html', 'list.html')], reverse=True)
+        items = ''.join('<li><a href="%s">%s</a></li>' % (f, f.replace('.html', '')) for f in files[:60])
         open(os.path.join(docs, 'list.html'), 'w', encoding='utf-8').write(
             '<!DOCTYPE html><meta charset="utf-8"><title>历史报告</title>'
             '<body style="font-family:system-ui;padding:20px;line-height:2"><h2>历史报告</h2><ul>%s</ul></body>' % items)
-        print('报告已写入 docs/%s' % fn)
 
         repo = os.environ.get('GITHUB_REPOSITORY', '').strip()
         if '/' in repo:
             owner, name = repo.split('/')[:2]
-            return 'https://%s.github.io/%s/%s' % (owner.lower(), name, fn)
+            base = 'https://%s.github.io/%s/' % (owner.lower(), name)
+            link1 = base + fn
+            if D: link2 = base + ofn
     except Exception as e:
         print('发布报告失败:', str(e)[:100])
-    return ''
+    return link1, link2
+
+
+# ---------------- 开盘速览：开盘涨停股 + 板块开盘涨幅 ----------------
+def _limit_ratio(code, name):
+    """涨停幅度：ST 主板 5%，双创 20%，北交所 30%，其余 10%（仅用于展示说明）"""
+    nm = (name or '').upper()
+    is_st = 'ST' in nm
+    if code.startswith(('300', '301', '688', '689')):
+        return 0.20
+    if code.startswith(('8', '4', '92')):
+        return 0.30
+    return 0.05 if is_st else 0.10
+
+def _open_limit_ratio(o, pc):
+    """开盘价是否等于某一档理论涨停价。返回命中的档位，未命中返回 None。
+    不依赖 ST 标识判断——低价股四舍五入后涨幅会偏离名义值，用价格比对最准。"""
+    if not pc or pc <= 0: return None
+    for r in (0.05, 0.10, 0.20, 0.30):
+        if abs(o - round(pc * (1 + r), 2)) < 0.005:
+            return r
+    return None
+
+def _board(code):
+    if code.startswith(('688', '689')): return '科创'
+    if code.startswith(('300', '301')): return '创业'
+    if code.startswith(('8', '4', '92')): return '北交'
+    return '主板'
+
+def fetch_open_board(tday):
+    """开盘速览数据。
+    开盘涨停用「涨停池的首次封板时间 fbt ≤ 09:30」判定——这是交易所口径的封板时刻，
+    比任何价格推算都可靠（不受 ST 档位、除权、新股无限制等干扰）。
+    行业/板块开盘涨幅则用行情源的今开与昨收计算。"""
+    FS = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048'
+    FIELDS = 'f12,f14,f17,f18,f100'
+
+    def page(pn):
+        url = ('https://push2.eastmoney.com/api/qt/clist/get?pn=%d&pz=100&po=1&np=1&fltt=2&invt=2'
+               '&fid=f3&fs=%s&fields=%s' % (pn, urllib.parse.quote(FS, safe='+,:'), FIELDS))
+        raw = _get(url, timeout=12)
+        if not raw: return []
+        try:
+            return (json.loads(raw).get('data') or {}).get('diff') or []
+        except Exception:
+            return []
+
+    rows = []
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for r in ex.map(page, range(1, 62)):
+            rows.extend(r)
+
+    gaps = {}
+    for r in rows:
+        o, pc, hy = r.get('f17'), r.get('f18'), (r.get('f100') or '').strip()
+        if not isinstance(o, (int, float)) or not isinstance(pc, (int, float)) or pc <= 0:
+            continue
+        if hy:
+            gaps.setdefault(hy, []).append((o / pc - 1) * 100)
+    total = sum(len(v) for v in gaps.values())
+
+    # 开盘涨停：涨停池中首次封板时间早于 09:30
+    open_limit = []
+    pool = limitup_pool(tday)
+    for it in pool:
+        fbt = it.get('fbt') or 0
+        if not fbt or fbt > 93000:
+            continue
+        pc = None
+        for r in rows:
+            if r.get('f12') == it['c']:
+                pc = r.get('f18'); o = r.get('f17'); break
+        else:
+            o = pc = None
+        gap = ((o / pc - 1) * 100) if (o and pc) else None
+        open_limit.append({'c': it['c'], 'n': it['n'], 'b': _board(it['c']),
+                           'hy': (it.get('hybk') or '').strip(),
+                           'open': o, 'prev': pc, 'gap': gap,
+                           'fbt': '%s:%s' % (str(fbt).zfill(6)[:2], str(fbt).zfill(6)[2:4]),
+                           'lbc': it.get('lbc') or 1,
+                           'pct': it.get('zdp')})
+    open_limit.sort(key=lambda x: (-(x['lbc'] or 0), -(x['gap'] or -99)))
+
+    hy_gap = [(k, sum(v)/len(v), len(v)) for k, v in gaps.items() if len(v) >= 3]
+    hy_gap.sort(key=lambda x: -x[1])
+
+    sec = []
+    raw2 = _get('https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=120&po=1&np=1&fltt=2&invt=2'
+                '&fid=f3&fs=m:90+t:2&fields=f12,f14,f3,f17,f18,f104,f105', timeout=15)
+    if raw2:
+        try:
+            for it in (json.loads(raw2).get('data') or {}).get('diff') or []:
+                o, pc = it.get('f17'), it.get('f18')
+                if not isinstance(o, (int, float)) or not isinstance(pc, (int, float)) or pc <= 0:
+                    continue
+                sec.append({'n': it.get('f14'), 'open_gap': (o/pc-1)*100,
+                            'close_gap': it.get('f3'), 'up': it.get('f104'), 'dn': it.get('f105')})
+        except Exception:
+            pass
+
+    return {'open_limit': open_limit, 'hy_gap': hy_gap, 'sec': sec,
+            'total': total, 'pool_n': len(pool)}
+
+def make_open_html(D, yday, tday):
+    def c(v): return '#cf222e' if v >= 0 else '#1a7f37'
+    def sg(v): return '%+.2f%%' % v
+
+    ol = D['open_limit']
+    ol_rows = ''.join(
+      '<tr><td class="m">%s</td><td><b>%s</b></td><td class="dim">%s</td><td class="dim">%s</td>'
+      '<td class="n">%d</td><td class="n dim">%s</td>'
+      '<td class="n" style="color:#cf222e;font-weight:700">%s</td>'
+      '<td class="n" style="color:#cf222e">%s</td></tr>' % (
+        r['c'], r['n'], r['b'], r['hy'], r['lbc'] or 1, r['fbt'],
+        sg(r['gap']) if r['gap'] is not None else '-',
+        sg(r['pct']) if r.get('pct') is not None else '-')
+      for r in ol) or '<tr><td colspan="8" class="dim" style="text-align:center;padding:16px">今日无竞价即封板的个股</td></tr>'
+
+    # 板块去重（Ⅱ/Ⅲ 变体只留第一个）
+    seen, sec_top = set(), []
+    for s in sorted(D['sec'], key=lambda x: -x['open_gap']):
+        key = (s['n'] or '').replace('Ⅱ', '').replace('Ⅲ', '').strip()
+        if key in seen: continue
+        seen.add(key); sec_top.append(s)
+        if len(sec_top) >= 10: break
+    sec_rows = ''.join(
+      '<tr><td class="n dim">%d</td><td><b>%s</b></td>'
+      '<td class="n" style="color:#cf222e;font-weight:700">%s</td>'
+      '<td class="n" style="color:%s">%s</td>'
+      '<td class="n dim">%s / %s</td></tr>' % (
+        i+1, s['n'], sg(s['open_gap']), c(s.get('close_gap') or 0),
+        sg(s['close_gap']) if s.get('close_gap') is not None else '-',
+        s.get('up', '-'), s.get('dn', '-'))
+      for i, s in enumerate(sec_top))
+
+    hy_top = D['hy_gap'][:12]
+    hy_rows = ''.join(
+      '<tr><td class="n dim">%d</td><td><b>%s</b></td><td class="n">%d</td>'
+      '<td class="n" style="color:#cf222e;font-weight:700">%s</td></tr>' % (
+        i+1, k, cnt, sg(v))
+      for i, (k, v, cnt) in enumerate(hy_top))
+
+    tpl = '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>开盘速览 __TDAY__</title>
+<style>
+:root{--bg:#f6f8fa;--panel:#fff;--ink:#1f2328;--sub:#59636e;--line:#d0d7de}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:13.5px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:20px 16px 50px}
+h1{font-size:20px;font-weight:800;letter-spacing:-.3px}
+.sub{color:var(--sub);font-size:12.5px;margin:3px 0 16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;margin-bottom:14px}
+h2{font-size:14px;font-weight:750;margin-bottom:9px;display:flex;align-items:center;gap:7px}
+h2 .cnt{font-size:11.5px;font-weight:400;color:var(--sub)}
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:12px;background:var(--panel);min-width:520px}
+th{background:#f2f5f8;text-align:left;padding:6px 9px;font-size:11px;color:#424a53;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:5px 9px;border-bottom:1px solid #eef1f4;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+.n{text-align:right;font-variant-numeric:tabular-nums}
+.m{font-family:Consolas,monospace;font-size:11px;color:#8b949e}
+.dim{color:#8b949e;font-size:11px}
+.note{background:#fffdf5;border:1px solid #e8dfb8;border-left:4px solid #9a6700;border-radius:8px;
+padding:11px 14px;margin:14px 0;font-size:12px;line-height:1.8}
+footer{margin-top:22px;padding-top:13px;border-top:1px solid var(--line);font-size:11px;color:var(--sub);line-height:1.7}
+</style></head><body><div class="wrap">
+<h1>开盘速览</h1>
+<div class="sub">__TDAY__ 开盘时点 · 全市场 __TOTAL__ 只有效报价</div>
+
+<div class="card">
+  <h2>竞价即封板 <span class="cnt">首次封板时间 ≤ 09:30，共 __OLN__ 只</span></h2>
+  <div class="tw"><table><thead><tr><th>代码</th><th>名称</th><th>市场</th><th>行业</th>
+  <th class="n">昨连板</th><th class="n">封板时间</th><th class="n">开盘涨幅</th><th class="n">当日涨跌</th></tr></thead>
+  <tbody>__OLROWS__</tbody></table></div>
+</div>
+
+<div class="card">
+  <h2>板块开盘涨幅 TOP10 <span class="cnt">板块指数口径，右侧为当前/收盘涨幅</span></h2>
+  <div class="tw"><table><thead><tr><th class="n">#</th><th>板块</th>
+  <th class="n">开盘涨幅</th><th class="n">当前/收盘涨幅</th><th class="n">涨/跌家数</th></tr></thead>
+  <tbody>__SECROWS__</tbody></table></div>
+</div>
+
+<div class="card">
+  <h2>行业开盘涨幅 TOP12 <span class="cnt">等权均值，仅统计成分≥3只</span></h2>
+  <div class="tw"><table><thead><tr><th class="n">#</th><th>行业</th><th class="n">成分数</th>
+  <th class="n">开盘涨幅</th></tr></thead><tbody>__HYROWS__</tbody></table></div>
+</div>
+
+<div class="note"><b>怎么读：</b>开盘涨幅和收盘涨幅差距越大，说明当天是<b>盘中拉升</b>而非竞价抢筹。
+开盘涨停股如果同时属于开盘涨幅靠前的板块，是最强的「板块+个股」共振信号。
+反之，开盘涨停但所在板块开盘平平，多为个股独立事件，持续性差。</div>
+
+<footer>数据源：东方财富实时行情接口 ｜ 生成时间 __GEN__<br>不构成投资建议</footer>
+</div></body></html>'''
+    return tpl.replace('__TDAY__', tday).replace('__TOTAL__', str(D['total'])) \
+              .replace('__OLN__', str(len(ol))).replace('__OLROWS__', ol_rows) \
+              .replace('__SECROWS__', sec_rows).replace('__HYROWS__', hy_rows) \
+              .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
 
 
 # ---------------- 推送 ----------------
@@ -680,11 +888,23 @@ def main():
     txt = make_text(A)
     print(txt)
 
-    # 生成完整版报告并拿到 Pages 链接（workflow 会把它提交到仓库）
-    link = publish_pages(A)
-    if link:
-        txt = txt + '\n\n完整明细（%d 只全列）：\n%s' % (A['n'], link)
-        print('报告链接:', link)
+    # 开盘速览（开盘涨停股 + 板块开盘涨幅）
+    D = None
+    try:
+        D = fetch_open_board(tday)
+        print('开盘速览：竞价封板 %d 只（当日涨停池 %d 只），行业 %d 个，板块 %d 个'
+              % (len(D['open_limit']), D.get('pool_n', 0), len(D['hy_gap']), len(D['sec'])))
+    except Exception as e:
+        print('开盘速览数据获取失败:', str(e)[:100])
+
+    # 生成完整报告并拿到 Pages 链接（workflow 会把它提交到仓库）
+    link1, link2 = publish_pages(A, D)
+    if link1:
+        txt = txt + '\n\n① 完整明细（%d 只全列）：\n%s' % (A['n'], link1)
+    if link2:
+        txt = txt + '\n② 开盘速览（开盘涨停 %d 只 + 板块开盘涨幅）：\n%s' % (len(D['open_limit']), link2)
+    if link1 or link2:
+        print('报告链接:', link1, link2)
 
     if no_push:
         print('\n[--no-push] 已跳过推送')
