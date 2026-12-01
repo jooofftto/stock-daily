@@ -54,8 +54,8 @@ jobs:
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          # 仓库是公开的，topic 本身不算秘密；保留兜底，避免 secret 没配时静默跳过
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'ztopen-95uk1meqk8' }}
+          # 只认 secret，不写兜底：secret 丢了就让这一步显式失败，绝不静默发到旧主题
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
@@ -82,8 +82,14 @@ jobs:
             echo "== 昨日涨停开盘监控 =="
             python limitup_open_cloud.py
           fi
+          # secret 丢失时显式失败（GitHub 会发失败邮件），而不是静默跳过推送
+          if [ -z "$NTFY_TOPIC" ]; then
+            echo "::error::NTFY_TOPIC 未配置，本次没有任何 ntfy 推送，请检查 Settings → Secrets and variables → Actions"
+            exit 1
+          fi
 
       - name: 发布报告到 GitHub Pages
+        if: always()        # 推送失败也要把当天报告发出去
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
