@@ -33,10 +33,10 @@ ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode 
 HDR = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
        'Referer': 'https://quote.eastmoney.com/'}
 
-def _get(url, retry=3, timeout=20):
+def _get(url, retry=3, timeout=20, headers=None):
     for i in range(retry):
         try:
-            req = urllib.request.Request(url, headers=HDR)
+            req = urllib.request.Request(url, headers=headers or HDR)
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                 return r.read().decode('utf-8', 'ignore')
         except Exception:
@@ -56,53 +56,99 @@ def board(c):
 # ---------------- 交易日 ----------------
 _CAL = {'days': set(), 'at': 0.0}
 
-def _calendar(days=45):
-    """一次请求取近 N 个交易日的日期集合，之后全走内存。
-    原先 prev_trading_day 在长假期间会连发 8~12 个单日请求。"""
-    if _CAL['days'] and time.time() - _CAL['at'] < 1800:
-        return _CAL['days']
-    raw = _get('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.000001'
-               '&fields1=f1,f2&fields2=f51&klt=101&fqt=1&lmt=%d' % days)
-    if raw:
-        try:
+
+class CalUnavailable(Exception):
+    """交易日历取不到（所有源都失败，或取到的数据过期）"""
+    pass
+
+
+def _cal_sources(days):
+    """依次尝试多个数据源取上证日K日期，返回 [(源名, 日期集合), ...]"""
+    out = []
+    # 1. 东财（首选，最快）
+    try:
+        raw = _get('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.000001'
+                   '&fields1=f1,f2&fields2=f51&klt=101&fqt=1&lmt=%d' % days,
+                   retry=2, timeout=10)
+        if raw:
             ks = (json.loads(raw).get('data') or {}).get('klines') or []
             got = {k.split(',')[0].replace('-', '') for k in ks if k}
             if got:
-                _CAL['days'] = got
-                _CAL['at'] = time.time()
-        except Exception as e:
-            print('交易日历解析失败:', str(e)[:80])
-    return _CAL['days']
+                out.append(('东财', got))
+    except Exception as e:
+        print('  东财日历失败:', str(e)[:60])
+    # 2. 腾讯
+    try:
+        raw = _get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get'
+                   '?param=sh000001,day,,,%d,qfq' % days, retry=2, timeout=10)
+        if raw:
+            node = (json.loads(raw).get('data') or {}).get('sh000001') or {}
+            ks = node.get('qfqday') or node.get('day') or []
+            got = {str(k[0]).replace('-', '') for k in ks if k}
+            if got:
+                out.append(('腾讯', got))
+    except Exception as e:
+        print('  腾讯日历失败:', str(e)[:60])
+    # 3. 新浪
+    try:
+        raw = _get('https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+                   'CN_MarketData.getKLineData?symbol=sh000001&scale=240&ma=no&datalen=%d' % days,
+                   retry=2, timeout=10,
+                   headers={'User-Agent': HDR['User-Agent'],
+                            'Referer': 'https://finance.sina.com.cn/'})
+        if raw:
+            got = {str(d['day']).replace('-', '') for d in json.loads(raw) if d.get('day')}
+            if got:
+                out.append(('新浪', got))
+    except Exception as e:
+        print('  新浪日历失败:', str(e)[:60])
+    return out
+
+
+def _calendar(days=60):
+    """交易日集合：多源兜底 + 新鲜度校验。
+    任一源可用即采用；全部失败或数据过期则抛 CalUnavailable ——
+    绝不把「取不到数据」当成「今天休市」，那是过去静默跳过、错推旧数据的根源。
+    原先 prev_trading_day 在长假期间会连发 8~12 个单日请求，这里一次拿够。"""
+    if _CAL['days'] and time.time() - _CAL['at'] < 1800:
+        return _CAL['days']
+    # 长假最多连休 9 天，日历最新日期必须落在这条线之后，否则视为残缺
+    fresh_after = (datetime.now(BJ) - timedelta(days=12)).strftime('%Y%m%d')
+    tried = []
+    for name, got in _cal_sources(days):
+        newest = max(got)
+        tried.append('%s %d天(最新%s)' % (name, len(got), newest))
+        if newest < fresh_after:
+            print('  日历过期，丢弃:', tried[-1])
+            continue
+        _CAL['days'] = got
+        _CAL['at'] = time.time()
+        print('交易日历来源:', tried[-1])
+        return got
+    raise CalUnavailable('三个源都不可用或数据过期: %s' % ('; '.join(tried) or '全部请求失败'))
+
 
 def is_trading_day(d):
-    cal = _calendar()
-    if cal:
-        return d in cal
-    # 兜底：日历整体拿不到时退回单日查询
-    raw = _get('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.000001'
-               '&fields1=f1,f2&fields2=f51,f53&klt=101&fqt=1&beg=%s&end=%s' % (d, d))
-    if not raw: return False
-    try:
-        return len((json.loads(raw).get('data') or {}).get('klines') or []) > 0
-    except Exception:
-        return False
+    return d in _calendar()
+
 
 def prev_trading_day(d):
     x = datetime.strptime(d, '%Y%m%d')
     cal = _calendar()
-    for _ in range(30):
+    for _ in range(40):
         x -= timedelta(days=1)
         k = x.strftime('%Y%m%d')
-        if (k in cal) if cal else is_trading_day(k):
+        if k in cal:
             return k
     return None
+
 
 def latest_trading_day():
     d = datetime.now(BJ)
     cal = _calendar()
-    for i in range(30):
+    for i in range(40):
         k = (d - timedelta(days=i)).strftime('%Y%m%d')
-        if (k in cal) if cal else is_trading_day(k):
+        if k in cal:
             return k
     return None
 
@@ -1019,25 +1065,33 @@ def main():
         sys.exit(1)
 
     force = '--force' in sys.argv            # 强制测试：非交易日也发一次
-    if force:
-        tday = latest_trading_day()
-        if not tday:
-            print('!! 找不到最近交易日'); sys.exit(1)
-        yday = prev_trading_day(tday)
-        live = False
-        print('[--force] 强制测试模式：%s 涨停 → %s 开盘（历史数据）' % (yday, tday))
-    else:
-        today = today_bj()
-        td = is_trading_day(today)
-        print('北京日期:', today, '交易日:', td)
-        if not td:
-            print('今天不是交易日，跳过（不推送）')
-            print('   想现在测试可加 --force 参数')
-            return
-        tday = today
-        yday = prev_trading_day(today)
-        now = datetime.now(BJ)
-        live = (now.hour * 100 + now.minute) >= 925      # 9:25 后视为已有开盘价
+    try:
+        if force:
+            tday = latest_trading_day()
+            if not tday:
+                print('!! 找不到最近交易日'); sys.exit(1)
+            yday = prev_trading_day(tday)
+            live = False
+            print('[--force] 强制测试模式：%s 涨停 → %s 开盘（历史数据）' % (yday, tday))
+        else:
+            today = today_bj()
+            td = is_trading_day(today)
+            print('北京日期:', today, '交易日:', td)
+            if not td:
+                print('今天不是交易日，跳过（不推送）')
+                print('   想现在测试可加 --force 参数')
+                return
+            tday = today
+            yday = prev_trading_day(today)
+            now = datetime.now(BJ)
+            live = (now.hour * 100 + now.minute) >= 925      # 9:25 后视为已有开盘价
+    except CalUnavailable as e:
+        msg = ('【涨停监控·数据源异常】\n交易日历取不到，本次无法判断交易日，已中止。\n'
+               '注意：这不是"今天休市"，是数据源（东财/腾讯/新浪）都不可用。\n%s' % str(e)[:300])
+        print(msg)
+        if not no_push:
+            print('推送:', push('涨停监控-数据源异常', msg)[0])
+        sys.exit(2)
 
     print('昨日:', yday, '今日:', tday, '实时模式:', live)
     A = analyze(yday, tday, live)
@@ -1048,6 +1102,20 @@ def main():
         if not no_push:
             print('推送:', push('涨停开盘监控-失败', msg)[0])
         sys.exit(1)
+
+    # 合理性校验：上一交易日离得太远、或样本数离谱 → 数据不可信，只告警不推正文
+    try:
+        gap_days = (datetime.strptime(tday, '%Y%m%d') - datetime.strptime(yday, '%Y%m%d')).days
+    except Exception:
+        gap_days = 99
+    if gap_days > 12 or A['n'] < 30:
+        msg = ('【涨停监控·数据异常已拦截】\n%s 任务已中止，未推送正文。\n'
+               '上一交易日 %s 距今 %d 个自然日，样本仅 %d 只，明显不合理。\n'
+               '疑似交易日历残缺，请检查东财/腾讯/新浪接口。' % (tday, yday, gap_days, A['n']))
+        print(msg)
+        if not no_push:
+            print('推送:', push('涨停监控-数据异常', msg)[0])
+        sys.exit(3)
 
     txt = make_text(A)
     print(txt)
