@@ -156,24 +156,45 @@ def today_bj():
     return datetime.now(BJ).strftime('%Y%m%d')
 
 # ---------------- 数据 ----------------
+_POOL_STATE = {'date': '', 'tc': 0, 'got': 0}
+
+
 def limitup_pool(date):
-    items, seen = [], set()
-    for page in range(0, 8):
-        url = ('https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989'
-               '&dpt=wz.ztzt&Pageindex=%d&pagesize=200&sort=fbt%%3Aasc&date=%s' % (page, date))
-        raw = _get(url)
-        if not raw: break
-        try:
-            data = json.loads(raw).get('data')
-        except Exception:
+    """昨日涨停池。东财单页上限 200，全部取完后按接口自报的 tc 校验完整性，
+    取不全就整轮重试 —— 旧版拿到半截池子也当完整用，会静默产出残缺报告。"""
+    items, tc = [], 0
+    for attempt in range(3):
+        items, seen = [], set()
+        for page in range(0, 8):
+            url = ('https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989'
+                   '&dpt=wz.ztzt&Pageindex=%d&pagesize=200&sort=fbt%%3Aasc&date=%s' % (page, date))
+            raw = _get(url, retry=2, timeout=15)
+            if not raw:
+                print('  涨停池第 %d 页请求失败，重试整轮' % page)
+                break
+            try:
+                data = json.loads(raw).get('data')
+            except Exception:
+                print('  涨停池第 %d 页解析失败，重试整轮' % page)
+                break
+            if not data or not data.get('pool'):
+                break
+            tc = data.get('tc') or tc
+            new = 0
+            for it in data['pool']:
+                if it['c'] in seen:
+                    continue
+                seen.add(it['c']); items.append(it); new += 1
+            if new == 0 or (tc and len(items) >= tc):
+                break
+            time.sleep(0.1)
+        if tc and len(items) >= tc:
             break
-        if not data or not data.get('pool'): break
-        new = 0
-        for it in data['pool']:
-            if it['c'] in seen: continue
-            seen.add(it['c']); items.append(it); new += 1
-        if new == 0 or len(items) >= (data.get('tc') or 0): break
-        time.sleep(0.1)
+        print('  涨停池不完整: %d/%d（第 %d 轮）' % (len(items), tc, attempt + 1))
+        time.sleep(0.6)
+    if tc and len(items) < tc:
+        print('!! 涨停池最终仍不完整: %d/%d' % (len(items), tc))
+    _POOL_STATE.update({'date': date, 'tc': tc, 'got': len(items)})
     return items
 
 def realtime_quotes(codes):
@@ -256,7 +277,7 @@ def analyze(yday, tday, live):
         k = '首板' if r['lbc'] == 1 else ('2板' if r['lbc'] == 2 else '3板+')
         lbg[k].append(r['gap'])
     rows.sort(key=lambda x: -x['gap'])
-    return {'yday': yday, 'tday': tday, 'n': n,
+    return {'yday': yday, 'tday': tday, 'n': n, 'pool_n': len(pool),
             'avg': sum(gaps)/n, 'median': gaps[n//2],
             'hi': sum(1 for g in gaps if g >= 1), 'lo': sum(1 for g in gaps if g < 0),
             'strong': sum(1 for g in gaps if g >= 4),
@@ -1118,6 +1139,15 @@ def main():
         sys.exit(3)
 
     txt = make_text(A)
+    # 数据完整性提示：池子或行情取不全时，在正文顶部明示，避免把残缺样本当结论
+    warn = []
+    if _POOL_STATE['tc'] and _POOL_STATE['got'] < _POOL_STATE['tc'] * 0.95:
+        warn.append('涨停池只取到 %d/%d 只' % (_POOL_STATE['got'], _POOL_STATE['tc']))
+    if A.get('pool_n') and A['n'] < A['pool_n'] * 0.9:
+        warn.append('行情只覆盖 %d/%d 只' % (A['n'], A['pool_n']))
+    if warn:
+        txt = '⚠️ 数据不完整：%s，以下结论仅供参考\n\n%s' % ('；'.join(warn), txt)
+        print('!! 数据不完整:', '；'.join(warn))
     print(txt)
 
     # 开盘速览（开盘涨停股 + 板块开盘涨幅）
@@ -1144,7 +1174,8 @@ def main():
         print('\n[--no-push] 已跳过推送')
         return
     # 主题带关键数字，手机锁屏就能看到结论
-    subject = '昨日涨停开盘 %s｜平均%+.2f%% 高开%d只' % (A['tday'], A['avg'], A['hi'])
+    subject = '%s昨日涨停开盘 %s｜平均%+.2f%% 高开%d只' % (
+        '⚠️ 数据不完整｜' if warn else '', A['tday'], A['avg'], A['hi'])
     desc, hit = push(subject, txt, make_mail_html(A))
     print('推送:', desc)
     if not hit:
