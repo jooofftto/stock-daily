@@ -54,7 +54,8 @@ jobs:
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          # 仓库是公开的，topic 本身不算秘密；保留兜底，避免 secret 没配时静默跳过
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'ztopen-95uk1meqk8' }}
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
@@ -64,11 +65,17 @@ jobs:
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           # 抢筹扫描用：报告发布到 Pages 后的访问根地址
           PAGES_URL: https://jooofftto.github.io/stock-daily
+          # 手动触发参数经 env 中转，避免 ${{ inputs.* }} 直接拼进 shell 造成命令注入
+          MODE: ${{ inputs.mode }}
+          FORCE: ${{ inputs.force }}
+          SCHED: ${{ github.event.schedule }}
         run: |
-          if [ "${{ inputs.mode }}" = "scan" ] || [ "${{ github.event.schedule }}" = "35 1 * * 1-5" ]; then
+          # 只打印各渠道配置长度（不泄露具体值）；为 0 表示该渠道没配
+          echo "channels: ntfy=${#NTFY_TOPIC} mail=${#MAIL_USER} bark=${#BARK_KEY} pushplus=${#PUSHPLUS_TOKEN} serverchan=${#SERVERCHAN_KEY}"
+          if [ "$MODE" = "scan" ] || [ "$SCHED" = "35 1 * * 1-5" ]; then
             echo "== 涨停抢筹扫描 =="
             python scan_limitup.py
-          elif [ "${{ inputs.force }}" = "true" ]; then
+          elif [ "$FORCE" = "true" ]; then
             echo "== 强制测试模式 =="
             python limitup_open_cloud.py --force
           else
