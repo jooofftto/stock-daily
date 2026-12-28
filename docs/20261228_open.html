@@ -1,0 +1,12 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>20261228 开盘速览 · 盘后补跑说明</title></head>
+<body style="background:#f6f8fa;color:#1f2328;font-family:-apple-system,'Microsoft YaHei',sans-serif;margin:0;padding:32px 16px;">
+<div style="max-width:760px;margin:0 auto;background:#fff;border:1px solid #d0d7de;border-radius:12px;padding:24px 26px;line-height:1.85;font-size:14px;">
+<div style="font-size:12px;color:#d95a0f;font-weight:700;letter-spacing:.05em;">STOCK-DAILY · 数据说明</div>
+<h2 style="margin:6px 0 12px;font-size:20px;">2026-12-28 开盘速览（竞价封板页）暂不展示盘后反推数据</h2>
+<p>今日 GitHub Actions 定时任务因平台排队延迟至北京时间 <b>16:31 / 16:48</b>（收盘后）才执行。集合竞价封板接口在盘后无法完整还原早盘 09:25 快照（反推结果为「竞价封板 0 只」），直接展示会造成严重误导，因此本页以说明代替。</p>
+<p><b>开盘监控相关代码已修复：</b>① 样本阈值由固定 <code>&lt;30</code> 改为「&lt;5 或覆盖率不足 60%」误杀拦截（今日 24 只非 ST 涨停已验证可正常生成）；② 非 09:25–10:00 时段补跑自动在页面顶部加「非早盘实时数据」横幅；③ 非早盘补跑且竞价数据为空时保留已有页面不覆盖。</p>
+<p>今日真实的早盘竞价与开盘数据请查看云函数准点推送的邮件：<b>09:25 早盘速递</b>、<b>09:35 涨停封单强度</b>、<b>09:35 涨幅 7%+</b>、<b>09:40 开盘抢筹扫描</b>。</p>
+<p><a href="./20261228.html">→ 查看 20261228 昨日涨停开盘幅度明细（真实开盘价，已补发）</a></p>
+</div></body></html>
