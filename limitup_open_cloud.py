@@ -19,6 +19,7 @@
     SERVERCHAN_KEY    Server酱 SendKey
 """
 import json, os, ssl, sys, time, urllib.request, urllib.parse
+import re
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -414,7 +415,20 @@ __BLOCKS__
    .replace('__GEN__', datetime.now(BJ).strftime('%Y-%m-%d %H:%M'))
 
 
-def publish_pages(A, D=None):
+def _with_banner(h, note):
+    if not note:
+        return h
+    import html as _html
+    bar = ('<div style="max-width:1120px;margin:12px auto 0;padding:12px 16px;background:#fff8f0;'
+           'border:1px solid #f0d9a8;border-left:4px solid #d95a0f;border-radius:8px;'
+           'font-size:13px;color:#7a4b00;line-height:1.7;"><b>⚠ 非早盘实时数据提示：</b>%s</div>'
+           ) % _html.escape(note)
+    if '<body>' in h:
+        return h.replace('<body>', '<body>' + bar, 1)
+    return re.sub(r'(<body[^>]*>)', lambda m: m.group(1) + bar, h, count=1)
+
+
+def publish_pages(A, D=None, run_note=''):
     """写入三个页面，返回 (昨日涨停开盘, 开盘速览, 开盘前热点) 三个链接"""
     link1 = link2 = link3 = ''
     try:
@@ -422,22 +436,27 @@ def publish_pages(A, D=None):
         docs = os.path.join(root, 'docs')
         os.makedirs(docs, exist_ok=True)
 
-        html = make_report_html(A)
+        html = _with_banner(make_report_html(A), run_note)
         fn = A['tday'] + '.html'
         open(os.path.join(docs, fn), 'w', encoding='utf-8').write(html)
         open(os.path.join(docs, 'index.html'), 'w', encoding='utf-8').write(html)
         print('① 昨日涨停开盘 → docs/%s' % fn)
 
         ofn = nfn = None
-        if D:
+        # 非早盘补跑且竞价数据为空（盘后接口无法还原集合竞价）：保留已存在的 _open.html 不覆盖
+        ofn_path = os.path.join(docs, A['tday'] + '_open.html')
+        skip_open = bool(run_note and D and not (D.get('open_limit') or []) and os.path.exists(ofn_path))
+        if skip_open:
+            print('② 非早盘补跑竞价数据为空，保留已有 %s 不覆盖' % (A['tday'] + '_open.html'))
+        if D and not skip_open:
             ofn = A['tday'] + '_open.html'
-            open(os.path.join(docs, ofn), 'w', encoding='utf-8').write(make_open_html(D, A['yday'], A['tday']))
+            open(os.path.join(docs, ofn), 'w', encoding='utf-8').write(_with_banner(make_open_html(D, A['yday'], A['tday']), run_note))
             print('② 开盘速览 → docs/%s（竞价封板 %d 只）' % (ofn, len(D['open_limit'])))
 
         try:
             gl, news = fetch_global(), fetch_news(20)
             nfn = A['tday'] + '_news.html'
-            open(os.path.join(docs, nfn), 'w', encoding='utf-8').write(make_news_html(gl, news, A['tday']))
+            open(os.path.join(docs, nfn), 'w', encoding='utf-8').write(_with_banner(make_news_html(gl, news, A['tday']), run_note))
             print('③ 开盘前热点 → docs/%s（外盘 %d 个，快讯 %d 条）' % (nfn, len(gl), len(news)))
         except Exception as e:
             print('开盘前热点生成失败:', str(e)[:100])
@@ -1129,16 +1148,27 @@ def main():
         gap_days = (datetime.strptime(tday, '%Y%m%d') - datetime.strptime(yday, '%Y%m%d')).days
     except Exception:
         gap_days = 99
-    if gap_days > 12 or A['n'] < 30:
+    # 弱市涨停基数小（如 24 只）属正常行情，不能按固定 <30 误杀；
+    # 真正异常是日期跨度过大、样本近零（<5）或有效行情覆盖率不足涨停池 60%。
+    if gap_days > 12 or A['n'] < 5 or (A.get('pool_n') and A['n'] < A['pool_n'] * 0.6):
         msg = ('【涨停监控·数据异常已拦截】\n%s 任务已中止，未推送正文。\n'
-               '上一交易日 %s 距今 %d 个自然日，样本仅 %d 只，明显不合理。\n'
-               '疑似交易日历残缺，请检查东财/腾讯/新浪接口。' % (tday, yday, gap_days, A['n']))
+               '上一交易日 %s 距今 %d 个自然日，有效样本 %d/%d 只（覆盖率不足60%%或不足5只）。\n'
+               '疑似交易日历残缺或行情接口异常，请检查东财/腾讯/新浪接口。'
+               % (tday, yday, gap_days, A['n'], A.get('pool_n') or 0))
         print(msg)
         if not no_push:
             print('推送:', push('涨停监控-数据异常', msg)[0])
         sys.exit(3)
 
     txt = make_text(A)
+    now_bj = datetime.now(BJ)
+    hm_bj = now_bj.hour * 100 + now_bj.minute
+    run_note = ''
+    if not (925 <= hm_bj <= 1000):
+        run_note = ('本页/本条推送生成于北京时间 %s（非 09:25–10:00 早盘窗口，属 GitHub 延迟或手动补跑）。'
+                    '开盘涨幅仍为真实开盘价，但「最新涨幅」及涨停封单相关统计为生成时刻/收盘快照，'
+                    '不代表早盘竞价与开盘强度，早盘结论请以云函数定时推送为准。' % now_bj.strftime('%Y-%m-%d %H:%M'))
+        txt = '⚠️ ' + run_note + '\n\n' + txt
     # 数据完整性提示：池子或行情取不全时，在正文顶部明示，避免把残缺样本当结论
     warn = []
     if _POOL_STATE['tc'] and _POOL_STATE['got'] < _POOL_STATE['tc'] * 0.95:
@@ -1160,7 +1190,7 @@ def main():
         print('开盘速览数据获取失败:', str(e)[:100])
 
     # 生成三个页面并拿到 Pages 链接（workflow 会提交到仓库）
-    link1, link2, link3 = publish_pages(A, D)
+    link1, link2, link3 = publish_pages(A, D, run_note=run_note)
     if link1:
         txt = txt + '\n\n① 完整明细（%d 只全列）：\n%s' % (A['n'], link1)
     if link2 and D:

@@ -16,7 +16,12 @@
     排除: 封单比<0.2% / 炸板>=6次 / 成交额<5000万
 """
 import json, sys, os, time, ssl, urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+BJ = timezone(timedelta(hours=8))
+
+
+def bj_now():
+    return datetime.now(BJ)
 from collections import defaultdict
 
 ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
@@ -200,7 +205,7 @@ def scan(date):
     seal = n / (n + nb) * 100 if (n + nb) else 0
 
     print("=" * 96)
-    print(f"  涨停抢筹扫描  {date}{note}    生成于 {datetime.now():%Y-%m-%d %H:%M:%S}    耗时 {time.time()-t0:.2f}s")
+    print(f"  涨停抢筹扫描  {date}{note}    生成于 {bj_now():%Y-%m-%d %H:%M:%S}（北京时间）    耗时 {time.time()-t0:.2f}s")
     print("=" * 96)
     print(f"  涨停 {n} 只   炸板 {nb} 只   封板率 {seal:.2f}%   "
           f"连板 {sum(1 for r in rows if r['lbc']>=2)} 只   "
@@ -250,7 +255,10 @@ def scan(date):
         print(f"  {pad(r['name'],10)}{pad(tstr(r['fbt']),8)}封单比{r['ratio']:>6.2f}%  "
               f"{pad(fm(r['amt']),10,'r')}  ← {r['why']}")
     print()
-    p = write_html(date, rows, live, dead, n, nb, seal)
+    now_bj = bj_now()
+    morning_ok = (date == now_bj.strftime("%Y%m%d")
+                  and 925 <= now_bj.hour * 100 + now_bj.minute <= 1000)
+    p = write_html(date, rows, live, dead, n, nb, seal, morning_ok=morning_ok)
     print(f"  HTML 看板: {p}\n")
     return {"date": date, "rows": rows, "live": live, "n": n, "nb": nb, "seal": seal}
 
@@ -282,7 +290,7 @@ tr:last-child td{{border-bottom:none}}.n{{text-align:right;font-variant-numeric:
 .note{{font-size:12.5px;color:var(--sub);border-left:2px solid var(--line);padding-left:12px;margin-top:14px}}
 .foot{{text-align:center;color:var(--sub);font-size:12px;margin-top:26px;line-height:1.9}}
 </style></head><body><div class="wrap">
-<div class="hero"><h1>涨停抢筹扫描 · {date}</h1>
+{banner}<div class="hero"><h1>涨停抢筹扫描 · {date}</h1>
 <div class="sub">封单比 = 封单额 ÷ 流通市值　|　生成时间 {now}　|　耗时 {cost:.2f}s</div>
 <div class="kpirow">
 <div class="kpi"><div class="l">涨停家数</div><div class="v up">{n}</div></div>
@@ -316,7 +324,7 @@ def out_path(fn):
     return fn
 
 
-def write_html(date, rows, live, dead, n, nb, seal):
+def write_html(date, rows, live, dead, n, nb, seal, morning_ok=True):
     def tbl(sel, g):
         if not sel:
             return ""
@@ -334,8 +342,8 @@ def write_html(date, rows, live, dead, n, nb, seal):
                 "<tbody>" + "".join(tr) + "</tbody></table>")
 
     titles = {
-        "A": ("A 档 · 一字 + 高封单", "最强的一档，但多数买不到，等开板回封", "tA"),
-        "B": ("B 档 · 早封 + 强封单", "能买到的最强档，主战场", "tB"),
+        "A": ("A 档 · 一字 + 高封单", "最强的一档，但多数买不到，等开板回封" if morning_ok else "9:25一字标签为历史首封时间，封单额为生成时刻快照", "tA"),
+        "B": ("B 档 · 早封 + 强封单", "能买到的最强档，主战场" if morning_ok else "非早盘时点生成：封单比/炸板次数为快照值，不代表 09:35 可买强度", "tB"),
         "C": ("C 档 · 降级", "只做板块龙头，不做跟风", "tC"),
         "D": ("D 档 · 10 点后封板", "不做连板，只当趋势票看", "tC"),
         "E": ("E 档 · 大市值封板", "封单比天然低，看的是资金体量不是连板潜力", "tE"),
@@ -371,7 +379,16 @@ def write_html(date, rows, live, dead, n, nb, seal):
                "<th class='n'>成交额</th><th>排除原因</th><th>行业</th></tr></thead><tbody>"
                + "".join(xtr) + "</tbody></table>")
 
-    html = HTML.format(date=date, now=f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+    now_s = f"{bj_now():%Y-%m-%d %H:%M:%S}（北京时间）"
+    banner = ""
+    if not morning_ok:
+        banner = (f'<div style="max-width:1120px;margin:0 auto;padding:14px 18px 0;">'
+                  f'<div style="background:#fff8f0;border:1px solid #f0d9a8;border-left:4px solid #d95a0f;'
+                  f'border-radius:10px;padding:12px 16px;font-size:13.5px;color:#7a4b00;line-height:1.8;">'
+                  f'<b>⚠ 非早盘时段补跑（生成时间 {now_s}）：</b>本页拉取的是当前/收盘涨停池，封单额与累计炸板次数为'
+                  f'<b>生成时刻快照而非 09:35 时点值</b>，因此下方 A/B 档分级已受盘后数据影响，'
+                  f'<b>仅作历史首封结构参考，不可当作早盘可买强度依据</b>。早盘真实抢筹强度请以 09:35 封单强度、09:40 抢筹扫描云函数邮件为准。</div></div>')
+    html = HTML.format(date=date, now=now_s, banner=banner,
                        cost=0.0, n=n, nb=nb, seal=seal, nlive=len(live), ndead=len(dead),
                        pdead=len(dead) / n * 100 if n else 0,
                        sections="\n".join(secs), hy_table=hy_table, x_table=x_table)
@@ -382,7 +399,7 @@ def write_html(date, rows, live, dead, n, nb, seal):
 
 
 if __name__ == "__main__":
-    d = sys.argv[1] if len(sys.argv) > 1 else datetime.now().strftime("%Y%m%d")
+    d = sys.argv[1] if len(sys.argv) > 1 else bj_now().strftime("%Y%m%d")
     res = scan(d)
     if not res:
         topic = os.environ.get("NTFY_TOPIC", "").strip()
