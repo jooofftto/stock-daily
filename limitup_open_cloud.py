@@ -246,12 +246,28 @@ def prev_close(code, date):
     return None
 
 # ---------------- 分析 ----------------
+def _rows_from_kline(pool, tday):
+    """用日K（开盘价）+ 前一交易日收盘价拼出开盘涨幅；不依赖实时行情接口。"""
+    codes = [x['c'] for x in pool]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        kl = dict(zip(codes, ex.map(lambda c: kline_day(c, tday), codes)))
+        pcs = dict(zip(codes, ex.map(lambda c: prev_close(c, tday), codes)))
+    rows = []
+    for it in pool:
+        c = it['c']; k = kl.get(c); pc = pcs.get(c)
+        if not k or not pc: continue
+        rows.append({'c': c, 'n': it['n'], 'b': board(c), 'lbc': it.get('lbc') or 1,
+                     'open': k['open'], 'prev': pc, 'gap': (k['open']/pc-1)*100, 'pct': k['pct']})
+    return rows
+
+
 def analyze(yday, tday, live):
     pool = limitup_pool(yday)
     if not pool: return None
     codes = [x['c'] for x in pool]
 
     rows = []
+    src = '实时行情' if live else '日K'
     if live:
         q = realtime_quotes(codes)
         for it in pool:
@@ -260,15 +276,20 @@ def analyze(yday, tday, live):
             gap = (r['open']/r['prev']-1)*100
             rows.append({'c': c, 'n': it['n'], 'b': board(c), 'lbc': it.get('lbc') or 1,
                          'open': r['open'], 'prev': r['prev'], 'gap': gap, 'pct': r.get('pct')})
+        # 2026-12-29：延迟补跑时 GitHub runner 的东财实时行情（push2 ulist）偶发返回空，
+        # 旧逻辑直接 rows=[] → analyze 返回 None → 「数据获取失败」exit 1，docs 一页不出。
+        # 实时行情覆盖不足 60% 时改用日K（开盘价来自日K，与实时口径一致）兜底。
+        need = max(1, int(len(pool) * 0.6))
+        if len(rows) < need:
+            live_n = len(rows)
+            print('!! 实时行情只覆盖 %d/%d 只（<60%%），改用日K兜底' % (live_n, len(pool)))
+            krows = _rows_from_kline(pool, tday)
+            if len(krows) > live_n:
+                rows = krows
+                src = '日K兜底'
+                print('   日K兜底得到 %d/%d 只' % (len(rows), len(pool)))
     else:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            kl = dict(zip(codes, ex.map(lambda c: kline_day(c, tday), codes)))
-            pcs = dict(zip(codes, ex.map(lambda c: prev_close(c, tday), codes)))
-        for it in pool:
-            c = it['c']; k = kl.get(c); pc = pcs.get(c)
-            if not k or not pc: continue
-            rows.append({'c': c, 'n': it['n'], 'b': board(c), 'lbc': it.get('lbc') or 1,
-                         'open': k['open'], 'prev': pc, 'gap': (k['open']/pc-1)*100, 'pct': k['pct']})
+        rows = _rows_from_kline(pool, tday)
     if not rows: return None
 
     gaps = sorted(r['gap'] for r in rows)
@@ -282,7 +303,7 @@ def analyze(yday, tday, live):
             'avg': sum(gaps)/n, 'median': gaps[n//2],
             'hi': sum(1 for g in gaps if g >= 1), 'lo': sum(1 for g in gaps if g < 0),
             'strong': sum(1 for g in gaps if g >= 4),
-            'rows': rows,
+            'rows': rows, 'src': src, 'fallback': (src == '日K兜底'),
             'lbg': {k: (len(v), sum(v)/len(v)) for k, v in lbg.items()}}
 
 def make_text(A):
@@ -1169,6 +1190,13 @@ def main():
                     '开盘涨幅仍为真实开盘价，但「最新涨幅」及涨停封单相关统计为生成时刻/收盘快照，'
                     '不代表早盘竞价与开盘强度，早盘结论请以云函数定时推送为准。' % now_bj.strftime('%Y-%m-%d %H:%M'))
         txt = '⚠️ ' + run_note + '\n\n' + txt
+    # 2026-12-29：实时行情为空时已改用日K兜底（analyze 里回退），在正文与页面横幅顶部说明，避免误读为实时快照
+    if A.get('fallback'):
+        fb_note = ('本次实时行情接口返回为空（覆盖不足 60%），开盘价/昨收改用日K历史数据兜底；'
+                   '开盘价=当日开盘价、昨收=前一交易日收盘价，口径与实时一致。')
+        txt = '⚠️ ' + fb_note + '\n\n' + txt
+        run_note = (run_note + ' ' + fb_note) if run_note else fb_note
+        print('!! 已使用日K兜底：' + fb_note)
     # 数据完整性提示：池子或行情取不全时，在正文顶部明示，避免把残缺样本当结论
     warn = []
     if _POOL_STATE['tc'] and _POOL_STATE['got'] < _POOL_STATE['tc'] * 0.95:
